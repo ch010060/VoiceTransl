@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -41,8 +42,41 @@ def preflight_model(base_url: str, model: str, *, client: httpx.Client | None = 
             active_client.close()
 
 
+def probe_server_slots(
+    base_url: str,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = 2.0,
+) -> int | None:
+    """Read-only probe of llama-server /props total_slots; returns None if unavailable."""
+    try:
+        parts = urlsplit(base_url)
+        if parts.scheme not in {"http", "https"} or not parts.netloc:
+            return None
+        props_url = urlunsplit((parts.scheme, parts.netloc, "/props", "", ""))
+    except Exception:
+        return None
+    owns_client = client is None
+    active_client = client or httpx.Client(timeout=timeout)
+    try:
+        response = active_client.get(props_url, timeout=timeout)
+        response.raise_for_status()
+        payload = response.json()
+        slots = payload.get("total_slots") if isinstance(payload, dict) else None
+        if isinstance(slots, int) and not isinstance(slots, bool) and slots >= 1:
+            return slots
+        return None
+    except Exception:
+        return None
+    finally:
+        if owns_client:
+            active_client.close()
+
+
 DEFAULT_MAX_TOKENS_CAP = 768
 DEFAULT_FREQUENCY_PENALTY = 0.1
+DEFAULT_HISTORY_MAX_LINES = 4
+DEFAULT_HISTORY_MAX_CHARS = 300
 
 # Sakura v1.0 native prompt (see GalTransl/Backend/Prompts.py). Sakura is trained on
 # newline-separated text, not JSON, so one subtitle per line maps back reliably.
@@ -65,6 +99,37 @@ def estimate_max_tokens(texts: Sequence[str], *, cap: int = DEFAULT_MAX_TOKENS_C
     return max(64, min(cap, 64 + int(input_chars * 1.5)))
 
 
+def _bounded_history_messages(
+    history: tuple[Sequence[str], Sequence[str]] | None,
+    *,
+    max_lines: int = DEFAULT_HISTORY_MAX_LINES,
+    max_chars: int = DEFAULT_HISTORY_MAX_CHARS,
+) -> list[dict[str, str]]:
+    if not history:
+        return []
+    raw_src, raw_dst = history
+    pairs = list(zip(to_prompt_lines(raw_src), to_prompt_lines(raw_dst)))
+    if not pairs:
+        return []
+    kept: list[tuple[str, str]] = []
+    used_chars = 0
+    for src, dst in reversed(pairs[-max_lines:]):
+        if not src or not dst:
+            continue
+        cost = len(src) + len(dst) + 2
+        if used_chars + cost > max_chars:
+            break
+        kept.append((src, dst))
+        used_chars += cost
+    if not kept:
+        return []
+    kept.reverse()
+    return [
+        {"role": "user", "content": SAKURA_USER_PREFIX + "\n".join(s for s, _ in kept)},
+        {"role": "assistant", "content": "\n".join(d for _, d in kept)},
+    ]
+
+
 def chat_completion_json_array(
     *,
     base_url: str,
@@ -74,18 +139,21 @@ def chat_completion_json_array(
     timeout: float = 120.0,
     max_tokens: int | None = None,
     frequency_penalty: float = DEFAULT_FREQUENCY_PENALTY,
+    history: tuple[Sequence[str], Sequence[str]] | None = None,
 ) -> list[str]:
     owns_client = client is None
     active_client = client or httpx.Client(timeout=timeout)
     try:
+        messages = [
+            {"role": "system", "content": SAKURA_SYSTEM_PROMPT},
+            *_bounded_history_messages(history),
+            {"role": "user", "content": SAKURA_USER_PREFIX + "\n".join(to_prompt_lines(texts))},
+        ]
         response = active_client.post(
             endpoint_url(base_url, "chat/completions"),
             json={
                 "model": model,
-                "messages": [
-                    {"role": "system", "content": SAKURA_SYSTEM_PROMPT},
-                    {"role": "user", "content": SAKURA_USER_PREFIX + "\n".join(to_prompt_lines(texts))},
-                ],
+                "messages": messages,
                 # Sakura-recommended sampling; frequency_penalty breaks repetition loops.
                 "temperature": 0.1,
                 "top_p": 0.3,
@@ -102,7 +170,7 @@ def chat_completion_json_array(
             raise OpenAICompatibleError("unsupported chat/completions response shape") from exc
         if choice.get("finish_reason") == "length":
             raise OpenAICompatibleError("chat/completions output truncated at max_tokens (likely repetition loop)")
-        return parse_translation_content(content, expected_count=len(texts))
+        return parse_translation_content(content, expected_count=len(texts), source_texts=texts)
     except httpx.HTTPError as exc:
         raise OpenAICompatibleError(f"chat/completions request failed: {exc}") from exc
     finally:
@@ -110,16 +178,21 @@ def chat_completion_json_array(
             active_client.close()
 
 
-def parse_translation_content(content: str, *, expected_count: int) -> list[str]:
+def parse_translation_content(
+    content: str,
+    *,
+    expected_count: int,
+    source_texts: Sequence[str] | None = None,
+) -> list[str]:
     if not content.lstrip().startswith("["):
-        lines = _parse_plain_line_translations(content, expected_count=expected_count)
+        lines = _parse_plain_line_translations(content, expected_count=expected_count, source_texts=source_texts)
         if lines is None:
             raise OpenAICompatibleError(f"translation count mismatch: expected {expected_count} lines")
         return lines
     try:
         parsed = json.loads(content)
     except json.JSONDecodeError as exc:
-        parsed = _parse_plain_line_translations(content, expected_count=expected_count)
+        parsed = _parse_plain_line_translations(content, expected_count=expected_count, source_texts=source_texts)
         if parsed is None:
             raise OpenAICompatibleError(f"chat/completions content is not valid JSON: {exc}") from exc
         return parsed
@@ -131,21 +204,31 @@ def parse_translation_content(content: str, *, expected_count: int) -> list[str]
     return parsed
 
 
-def _parse_plain_line_translations(content: str, *, expected_count: int) -> list[str] | None:
-    lines = [_strip_translation_quotes(line.strip()) for line in content.splitlines() if line.strip()]
-    if len(lines) != expected_count:
+def _parse_plain_line_translations(
+    content: str,
+    *,
+    expected_count: int,
+    source_texts: Sequence[str] | None = None,
+) -> list[str] | None:
+    raw_lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if len(raw_lines) != expected_count:
         return None
-    return lines
+    if source_texts is None:
+        return [_strip_translation_quotes(line) for line in raw_lines]
+    return [_strip_translation_quotes(line, source=src) for line, src in zip(raw_lines, source_texts)]
 
 
-def _strip_translation_quotes(text: str) -> str:
+def _strip_translation_quotes(text: str, *, source: str | None = None) -> str:
     pairs = [("「", "」"), ("『", "』"), ('"', '"'), ("'", "'")]
     stripped = text.strip()
+    source_stripped = source.strip() if source is not None else None
     changed = True
     while changed and len(stripped) >= 2:
         changed = False
         for left, right in pairs:
             if stripped.startswith(left) and stripped.endswith(right):
+                if source_stripped is not None and source_stripped.startswith(left) and source_stripped.endswith(right):
+                    break
                 stripped = stripped[len(left) : -len(right)].strip()
                 changed = True
                 break
