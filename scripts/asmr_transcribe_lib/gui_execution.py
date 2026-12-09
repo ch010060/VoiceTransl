@@ -14,6 +14,7 @@ import threading
 from .gui_plan import (ExecutionPlan, PlannedTrack, Provenance, file_stamp, is_existing_subtitle_skip,
                        make_provenance, path_key, validate_srt)
 from .local_faster_whisper import FasterWhisperConfig, find_faster_whisper_model_dir, run_faster_whisper_transcription
+from .native_faster_whisper import PersistentNativeTranscriber
 from .pipeline import TaskResult, process_audio_task, run_tasks
 from .runtime import CancellationToken, ObserverError, PipelineCancelled, PipelineEvent, TaskRuntime
 from .gui_errors import ExecutionFailure, failure_record, srt_failure
@@ -100,8 +101,8 @@ class _OrderedAsrGate:
                     if track_id not in self._remaining:
                         self._active += 1
                         return
-                    if self._remaining.index(track_id) < free:
-                        self._remaining.remove(track_id)
+                    if self._remaining[0] == track_id:
+                        self._remaining.pop(0)
                         self._active += 1
                         self._cond.notify_all()
                         return
@@ -192,9 +193,12 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
     outcomes: dict[str, TrackOutcome] = {}
     planned = {track.task.audio_path: track for track in plan.planned_tracks}
     ordered_tracks = ordered_execution_tracks(plan)
+    # PersistentNativeTranscriber serializes GPU ASR internally behind a non-FIFO lock;
+    # keep gate permits at 1 for it so dispatch strictly matches prefetch_paths even if transcribe_parallel >= 2.
+    asr_permits = 1 if isinstance(transcriber, PersistentNativeTranscriber) else settings["transcribe_parallel"]
     asr_gate = _OrderedAsrGate(
         [t.track_id for t in ordered_tracks if t.task.action == "process" and not t.task.transcribe_srt_path.exists()],
-        permits=settings["transcribe_parallel"],
+        permits=asr_permits,
     )
     work_prompts: dict[str, str | None] = {}
     if settings.get("initial_prompt") is not None:
