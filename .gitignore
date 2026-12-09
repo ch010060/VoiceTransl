@@ -29,3 +29,8 @@ _xxl_data
 project/config.yaml
 separate/
 crispasr
+
+# Local historical test/evidence/benchmark artifacts (inventory before removal).
+/.asmr_*/
+/.tmp_phase*/
+/.pytest_cache/

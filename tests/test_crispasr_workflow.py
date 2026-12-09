@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 _ORIGINAL_STDOUT = sys.stdout
 _ORIGINAL_STDERR = sys.stderr
 from app import (
@@ -30,6 +32,19 @@ MODEL_FILE = CRISPASR_DIR / "qwen3-asr-1.7b-q4_k.gguf"
 ALIGNER_FILE = CRISPASR_DIR / "qwen3-forced-aligner-0.6b-q4_k.gguf"
 EXECUTABLE = CRISPASR_DIR / "crispasr.exe"
 PARAM_FILE = CRISPASR_DIR / "param.txt"
+
+
+@pytest.fixture(autouse=True)
+def unit_crispasr_assets(tmp_path, monkeypatch, request):
+    if request.node.name == "test_transcribes_free_talk_mp3_to_japanese_srt":
+        return
+    directory = tmp_path / "crispasr"
+    directory.mkdir()
+    for name in ("MODEL_FILE", "ALIGNER_FILE", "EXECUTABLE"):
+        path = directory / globals()[name].name
+        path.write_bytes(b"synthetic-unit-test-asset-not-for-inference")
+        monkeypatch.setitem(globals(), name, path)
+    monkeypatch.chdir(tmp_path)
 
 
 class CrispASRWorkflowTest(unittest.TestCase):
