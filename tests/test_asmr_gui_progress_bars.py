@@ -222,3 +222,32 @@ def test_gui_progress_model_delegate_and_batch_progress_bar(app, tmp_path):
         window.close()
         window.deleteLater()
         app.processEvents()
+
+
+def test_reconciliation_preserves_latest_worker_offset_after_interruption(app, tmp_path):
+    lib = tmp_path / "lib"
+    for name in ("RJ001/01.wav", "RJ001/02.wav"):
+        p = lib / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"wav")
+    plan = build_execution_plan(lib, mode="full")
+    model = RunModel()
+    run_id = str(uuid4())
+    model.begin_run(plan, run_id)
+    t1, t2 = plan.planned_tracks[0], plan.planned_tracks[1]
+
+    model.apply_event({"event": "run_started", "run_id": run_id, "work_id": None, "track_id": None,
+                       "track_revision": None, "stage": None, "status": "running", "elapsed_ms": 0, "payload": {}})
+    model.apply_event({"event": "track_finished", "run_id": run_id, "work_id": t1.work_id, "track_id": t1.track_id,
+                       "track_revision": 1, "stage": None, "status": "success", "elapsed_ms": 10_000,
+                       "payload": {"outcome": "success"}})
+    # Later heartbeat/progress arrives at 120s before worker crashes without run_finished
+    model.apply_event({"event": "heartbeat", "run_id": run_id, "work_id": None, "track_id": None,
+                       "track_revision": None, "stage": None, "status": None, "elapsed_ms": 120_000, "payload": {}})
+    model.apply_reconciliation({
+        "run_id": run_id, "plan_hash": plan.plan_hash,
+        "tracks": {t1.track_id: {"work_id": t1.work_id, "revision": 1, "status": "success", "ended_ms": 10_000}},
+        "missing_track_ids": [t2.track_id],
+    })
+    assert model.batch_elapsed() == 120.0
+

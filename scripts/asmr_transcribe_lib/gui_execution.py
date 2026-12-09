@@ -427,10 +427,10 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                             return
                         last_done = done
                         last_report = now
-                    emit(PipelineEvent(
-                        "translation_progress", track.track_id, "translation", "running",
-                        (done / total, float(done), float(total)),
-                    ))
+                        emit(PipelineEvent(
+                            "translation_progress", track.track_id, "translation", "running",
+                            (done / total, float(done), float(total)),
+                        ))
 
                 try:
                     parameters = inspect.signature(translator).parameters

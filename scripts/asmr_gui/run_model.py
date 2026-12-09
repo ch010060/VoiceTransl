@@ -344,7 +344,7 @@ class RunModel(QObject):
             state.elapsed = None
             missing.append(track_id)
         if self._run_started_ms is not None and self._run_ended_ms is None:
-            self._run_ended_ms = max(self._work_end.values(), default=self._worker_ms)
+            self._run_ended_ms = max((*self._work_end.values(), self._worker_ms))
         self._notify(missing)
 
     def summary(self) -> dict:
