@@ -269,6 +269,67 @@
         "五感"
       ],
       "note": "Phrase よしてやれ may be transcribed with kanji 良."
+    },
+    {
+      "wrong": "コムの中",
+      "correct": "ゴムの中",
+      "include_any": [
+        "精液",
+        "出し",
+        "中出し",
+        "祝杯",
+        "匂い",
+        "溜まっ"
+      ],
+      "note": "Adult context: ゴムの中 is often misrecognized as コムの中."
+    },
+    {
+      "wrong": "三三駆動",
+      "correct": "三三九度",
+      "include_any": [
+        "三三駆動"
+      ],
+      "note": "Homophone misrecognition of 三三九度."
+    },
+    {
+      "wrong": "三三苦道",
+      "correct": "三三九度",
+      "include_any": [
+        "三三苦道"
+      ],
+      "note": "Homophone misrecognition of 三三九度."
+    },
+    {
+      "wrong": "必要に舐め",
+      "correct": "執拗に舐め",
+      "include_any": [
+        "舐め",
+        "舌",
+        "指",
+        "耳",
+        "乳首"
+      ],
+      "note": "Ungrammatical 必要に舐め is a common homophone for 執拗に舐め."
+    },
+    {
+      "wrong": "口に吹くん",
+      "correct": "口に含ん",
+      "include_any": [
+        "口に吹くん"
+      ],
+      "note": "Homophone misrecognition of 口に含ん(だり)."
+    },
+    {
+      "wrong": "散々散らされた",
+      "correct": "散々じらされた",
+      "include_any": [
+        "おまんこ",
+        "おちんちん",
+        "下手くそ",
+        "イけ",
+        "いけ"
+      ],
+      "note": "Adult teasing context: じらされた may be transcribed as 散らされた."
     }
   ]
 }

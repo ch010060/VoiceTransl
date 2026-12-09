@@ -18,6 +18,7 @@ from .pipeline import TaskResult, process_audio_task, run_tasks
 from .runtime import CancellationToken, ObserverError, PipelineCancelled, PipelineEvent, TaskRuntime
 from .gui_errors import ExecutionFailure, failure_record, srt_failure
 from .srt_normalization import normalize_srt_bytes, TimestampOrderError, WARNING_CODE, FALLBACK_WARNING_CODE
+from .work_prompt import build_work_initial_prompt
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,17 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
     lock = threading.RLock()
     outcomes: dict[str, TrackOutcome] = {}
     planned = {track.task.audio_path: track for track in plan.planned_tracks}
+    work_prompts: dict[str, str | None] = {}
+    if settings.get("initial_prompt") is not None:
+        tracks_by_work: dict[str, list[str]] = {}
+        for item in plan.tracks:
+            tracks_by_work.setdefault(item.work_id, []).append(item.task.audio_path.name)
+        for work in plan.works:
+            work_prompts[work.work_id] = build_work_initial_prompt(
+                settings["initial_prompt"],
+                work.relative_path,
+                tracks_by_work.get(work.work_id, ()),
+            )
 
     def emit(event: PipelineEvent) -> None:
         if observer is not None:
@@ -319,9 +331,14 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                     raise
                 except Exception as exc:
                     raise ExecutionFailure("OUTPUT_PUBLICATION_FAILED", exc) from exc
+            effective_fw_config = faster_whisper_config
+            if isinstance(faster_whisper_config, FasterWhisperConfig) and track.work_id in work_prompts:
+                work_prompt = work_prompts[track.work_id]
+                if work_prompt != faster_whisper_config.initial_prompt:
+                    effective_fw_config = replace(faster_whisper_config, initial_prompt=work_prompt)
             runtime = TaskRuntime(stage_changed, token.checkpoint, validate, publish)
             result = process_audio_task(
-                effective_task, project_root=project_root, faster_whisper_config=faster_whisper_config,
+                effective_task, project_root=project_root, faster_whisper_config=effective_fw_config,
                 transcriber=gated_transcriber, translator=checked_translator if translator is not None else None,
                 opencc_converter=checked_opencc, runtime=runtime,
             )
