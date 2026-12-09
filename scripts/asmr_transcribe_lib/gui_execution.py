@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import threading
+import time
 
 from .gui_plan import (ExecutionPlan, PlannedTrack, Provenance, file_stamp, is_existing_subtitle_skip,
                        make_provenance, path_key, validate_srt)
@@ -410,8 +411,33 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                 emit(PipelineEvent("asr_reused", track.track_id, reason="matching_provenance"))
             def checked_translator(source, target):
                 token.checkpoint()
+                report_lock = threading.Lock()
+                last_done = -1
+                last_report = 0.0
+
+                def report_translation(done: int, total: int) -> None:
+                    nonlocal last_done, last_report
+                    if total < 1 or done < 0 or done > total:
+                        return
+                    now = time.monotonic()
+                    with report_lock:
+                        if done <= last_done:
+                            return
+                        if done not in (0, total) and (now - last_report) < 0.15:
+                            return
+                        last_done = done
+                        last_report = now
+                    emit(PipelineEvent(
+                        "translation_progress", track.track_id, "translation", "running",
+                        (done / total, float(done), float(total)),
+                    ))
+
                 try:
-                    output = translator(source, target)
+                    parameters = inspect.signature(translator).parameters
+                    if "progress_callback" in parameters or any(p.kind == p.VAR_KEYWORD for p in parameters.values()):
+                        output = translator(source, target, progress_callback=report_translation)
+                    else:
+                        output = translator(source, target)
                 except (ObserverError, PipelineCancelled, ExecutionFailure):
                     raise
                 except Exception as exc:

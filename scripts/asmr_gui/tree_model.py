@@ -133,11 +133,27 @@ class WorkTrackModel(QAbstractItemModel):
         tone = ("danger" if state.status == "failed" else "warning" if state.status in {"cancelled", "not_started", "interrupted"}
                 or state.warnings else "success" if state.status in TERMINAL else "active" if state.status == "running" else "muted")
         if state.status in TERMINAL or state.status == "interrupted":
-            progress = {"mode": "terminal", "ratio": None, "caption": status_label(state)}
+            terminal_captions = {
+                "success": "100%",
+                "transcribed": "100%",
+                "copied": "已複製",
+                "skipped": "已略過",
+                "failed": "失敗",
+            }
+            progress = {"mode": "terminal", "ratio": None, "caption": terminal_captions.get(state.status, "—")}
         elif state.status == "running" and state.stage == "asr" and state.ratio is not None:
             progress = {"mode": "reported", "ratio": state.ratio, "caption": f"ASR {state.ratio:.0%}"}
+        elif state.status == "running" and state.stage == "translation" and state.ratio is not None:
+            if state.progress_counts is not None:
+                done, total = state.progress_counts
+                caption = f"翻譯 {done}/{total} ({state.ratio:.0%})"
+            else:
+                caption = f"翻譯 {state.ratio:.0%}"
+            progress = {"mode": "reported", "ratio": state.ratio, "caption": caption}
         elif state.status == "running":
-            progress = {"mode": "indeterminate", "ratio": None, "caption": status_label(state)}
+            waiting = state.stage in {"waiting_asr", "waiting_dependency"}
+            progress = {"mode": "indeterminate", "ratio": None, "waiting": waiting,
+                        "caption": "排隊中" if waiting else "處理中"}
         else:
             progress = {"mode": "terminal", "ratio": None, "caption": "—"}
         return {"kind": "track", "id": node.id, "status": state.status, "tone": tone,

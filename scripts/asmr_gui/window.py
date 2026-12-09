@@ -6,17 +6,18 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-from PyQt6.QtCore import QEvent, QSettings, QSize, Qt, QUrl, QTimer
-from PyQt6.QtGui import QDesktopServices, QPainter
+from PyQt6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer
+from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton, QSizePolicy,
-    QSplitter, QTreeView, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QSizePolicy, QSplitter, QTreeView, QVBoxLayout, QWidget,
 )
 
 from .delegates import ProgressDelegate
 from .app_icon import application_icon
+from .run_model import format_elapsed
 from .settings import SettingsDialog, default_settings
 from .theme import THEME, action_icon
 from .tree_model import ROLE_NODE, WorkFilterProxyModel, WorkTrackModel
@@ -44,6 +45,67 @@ class ElidingLabel(QLabel):
         painter.setPen(self.palette().color(self.foregroundRole()))
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter,
                          self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()))
+
+
+class BatchProgressBar(QWidget):
+    """Owner-drawn batch progress bar matching ProgressDelegate without spawning QProgressBar widgets."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._value = 0
+        self._maximum = 1
+        self._caption = "尚未載入音軌"
+        self._tone = "info"
+        self.setFixedHeight(22)
+        self.setMinimumWidth(140)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def value(self) -> int:
+        return self._value
+
+    def maximum(self) -> int:
+        return self._maximum
+
+    def format(self) -> str:
+        return self._caption
+
+    def set_progress(self, resolved: int, planned: int, tone: str) -> None:
+        if planned > 0:
+            pct = int(round((resolved / planned) * 100))
+            new_val, new_max = min(resolved, planned), planned
+            new_cap = f"{resolved} / {planned} 軌 · {pct}%"
+        else:
+            new_val, new_max, new_cap = 0, 1, "尚未載入音軌"
+        if (new_val, new_max, new_cap, tone) != (self._value, self._maximum, self._caption, self._tone):
+            self._value, self._maximum, self._caption, self._tone = new_val, new_max, new_cap, tone
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(QColor("#354e68"), 1))
+        painter.setBrush(QColor("#101c28"))
+        painter.drawRoundedRect(rect, 5, 5)
+        ratio = (self._value / self._maximum) if self._maximum > 0 else 0.0
+        color = QColor(THEME.get(self._tone, THEME["info"]))
+        if ratio > 0:
+            fill = QRectF(rect)
+            fill.setWidth(max(6.0, rect.width() * min(1.0, ratio)))
+            tint = QColor(color)
+            tint.setAlpha(120)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tint)
+            painter.drawRoundedRect(fill, 5, 5)
+            accent = QRectF(fill.left() + 1, fill.bottom() - 2.0, max(2.0, fill.width() - 2), 2.0)
+            painter.setBrush(color)
+            painter.drawRoundedRect(accent, 1, 1)
+        painter.setPen(QColor("#edf4fc"))
+        font = painter.font()
+        font.setBold(True)
+        font.setPointSize(max(8, font.pointSize() - 1))
+        painter.setFont(font)
+        painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._caption)
 
 
 class TitleBar(QWidget):
@@ -209,21 +271,30 @@ class BatchWindow(QMainWindow):
         content.addWidget(self.toolbar)
         summary = QWidget()
         summary.setObjectName("summary")
-        summary.setFixedHeight(62)
-        summary_row = QHBoxLayout(summary)
-        summary_row.setContentsMargins(13, 8, 13, 8)
-        summary_row.setSpacing(16)
+        summary.setFixedHeight(74)
+        summary_box = QVBoxLayout(summary)
+        summary_box.setContentsMargins(13, 8, 13, 8)
+        summary_box.setSpacing(6)
+        summary_top = QHBoxLayout()
+        summary_top.setSpacing(12)
         summary_icon = QLabel()
-        summary_icon.setPixmap(action_icon("file").pixmap(22, 22))
-        summary_row.addWidget(summary_icon)
-        summary_row.addWidget(QLabel("批次總覽"))
+        summary_icon.setPixmap(action_icon("file").pixmap(20, 20))
+        summary_top.addWidget(summary_icon)
         self.state_label = QLabel()
         self.state_label.setObjectName("summaryState")
-        summary_row.addWidget(self.state_label)
-        summary_row.addWidget(self._separator())
+        summary_top.addWidget(self.state_label)
+        self.batch_progress = BatchProgressBar()
+        self.batch_progress.setObjectName("batchProgress")
+        summary_top.addWidget(self.batch_progress, 1)
+        self.batch_elapsed_label = QLabel("耗時 —")
+        self.batch_elapsed_label.setObjectName("muted")
+        self.batch_elapsed_label.setMinimumWidth(74)
+        self.batch_elapsed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        summary_top.addWidget(self.batch_elapsed_label)
+        summary_box.addLayout(summary_top)
         self.summary_label = ElidingLabel()
         self.summary_label.setObjectName("summaryNumbers")
-        summary_row.addWidget(self.summary_label, 1)
+        summary_box.addWidget(self.summary_label)
         content.addWidget(summary)
         filters = QHBoxLayout()
         filters.setSpacing(10)
@@ -339,6 +410,7 @@ class BatchWindow(QMainWindow):
         controller.close_ready.connect(self._safe_close)
         controller.run_model.changed.connect(self._sync)
         controller.run_model.selection_changed.connect(self._sync)
+        self.tree_model._timer.timeout.connect(self._refresh_batch_elapsed)
         self._settings_changed()
         self._sync()
         self._toggle_logs()
@@ -543,9 +615,10 @@ class BatchWindow(QMainWindow):
         if state == "FINISHED" and not failed:
             tone = "warning" if summary.get("cancelled", 0) or summary.get("not_started", 0) else "success"
         self.state_label.setStyleSheet(f"color:{THEME[tone]};font-weight:700;")
+        self.batch_progress.set_progress(resolved, planned, tone)
+        self._refresh_batch_elapsed()
         self.summary_label.setText(
             f"作品 {total}（已選 {selected}）   執行中 {summary.get('active_works', 0)}   │   "
-            f"Track 已處理 {resolved} / {planned}   │   "
             f"成功 {summary.get('success', 0)}   失敗 {failed}   "
             f"略過 {summary.get('skipped', 0)}   複製 {summary.get('copied', 0)}   僅轉錄 {summary.get('transcribed', 0)}")
         self.selection_label.setText(f"已選 {selected} / {total}")
@@ -560,6 +633,10 @@ class BatchWindow(QMainWindow):
         self.output_button.setEnabled(bool(self.controller.root))
         self.output_button.setToolTip(f"開啟輸出所在根目錄：{self.controller.root}" if self.controller.root else "開啟輸出目錄")
         self.tree.viewport().update()
+
+    def _refresh_batch_elapsed(self):
+        elapsed = self.controller.run_model.batch_elapsed()
+        self.batch_elapsed_label.setText("耗時 " + format_elapsed(elapsed))
 
     def _backend(self, result):
         result = result or {}

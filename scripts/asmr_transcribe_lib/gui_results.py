@@ -479,6 +479,12 @@ class RunStore:
                 source = "native_ct2_segment" if self.plan.settings.get("transcribe_backend") == "native" else "xxl_segment_start"
                 payload = {"reported_ratio": max(0, min(1, ratio)), "current_audio_s": current,
                            "total_audio_s": total, "source": source}
+            elif name == "translation_progress":
+                ratio, done, total = event.progress or (None, None, None)
+                if any(not isinstance(v, (float, int)) or isinstance(v, bool) or not math.isfinite(v) for v in (ratio, done, total)) or int(total) < 1 or int(done) < 0 or int(done) > int(total):
+                    raise ProtocolError("invalid translation progress")
+                payload = {"reported_ratio": max(0.0, min(1.0, float(ratio))), "completed_chunks": int(done),
+                           "total_chunks": int(total)}
             elif name in {"track_finished", "track_failed", "track_cancelled", "track_not_started"}:
                 if status not in TERMINAL:
                     raise ProtocolError("invalid terminal outcome")
