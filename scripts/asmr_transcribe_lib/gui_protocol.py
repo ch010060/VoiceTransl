@@ -10,7 +10,7 @@ VERSION = "1.0"
 MAX_LINE = 64 * 1024
 EVENTS = {
     "worker_ready", "run_started", "work_discovered", "track_queued",
-    "track_started", "stage_changed", "asr_progress", "track_finished",
+    "track_started", "stage_changed", "asr_progress", "translation_progress", "track_finished",
     "track_failed", "track_cancelled", "track_not_started", "heartbeat",
     "control_ack", "run_finished",
 }
@@ -30,6 +30,7 @@ PAYLOAD_FIELDS = {
     "track_started": {"action"},
     "stage_changed": {"reused", "progress_mode"},
     "asr_progress": {"reported_ratio", "current_audio_s", "total_audio_s", "source", "warnings"},
+    "translation_progress": {"reported_ratio", "completed_chunks", "total_chunks"},
     "track_finished": {"outcome", "output_ids", "receipt_id", "warnings"},
     "track_failed": {"error", "receipt_id"},
     "track_cancelled": {"reason", "checkpoint_refs", "receipt_id"},
@@ -102,7 +103,7 @@ def validate_event(event: object, run_id: str) -> dict:
             raise ProtocolError("revision without Track")
     elif event["work_id"] is None or not _integer(event["track_revision"], 1):
         raise ProtocolError("invalid Track envelope")
-    if (name.startswith("track_") or name in {"stage_changed", "asr_progress"}) != (track is not None):
+    if (name.startswith("track_") or name in {"stage_changed", "asr_progress", "translation_progress"}) != (track is not None):
         raise ProtocolError("invalid event scope")
     if name == "work_discovered" and event["work_id"] is None:
         raise ProtocolError("missing Work")
@@ -116,7 +117,8 @@ def validate_event(event: object, run_id: str) -> dict:
     if not REQUIRED_PAYLOAD[name] <= payload.keys():
         raise ProtocolError("missing event payload fields")
     expected_status = {"track_queued": "queued", "track_started": "running", "stage_changed": "running",
-                       "asr_progress": "running", "track_failed": "failed", "track_cancelled": "cancelled",
+                       "asr_progress": "running", "translation_progress": "running",
+                       "track_failed": "failed", "track_cancelled": "cancelled",
                        "track_not_started": "not_started"}.get(name)
     if expected_status and event["status"] != expected_status:
         raise ProtocolError("event status mismatch")
@@ -138,6 +140,13 @@ def validate_event(event: object, run_id: str) -> dict:
         values = [payload.get(k) for k in ("reported_ratio", "current_audio_s", "total_audio_s")]
         if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) for v in values) or values[2] <= 0 or not 0 <= values[0] <= 1 or payload.get("source") not in {"xxl_segment_start", "native_ct2_segment"}:
             raise ProtocolError("invalid ASR progress")
+    if name == "translation_progress":
+        ratio = payload.get("reported_ratio")
+        done = payload.get("completed_chunks")
+        total = payload.get("total_chunks")
+        if (not isinstance(ratio, (int, float)) or isinstance(ratio, bool) or not math.isfinite(ratio)
+                or not 0 <= ratio <= 1 or not _integer(total, 1) or not _integer(done, 0) or done > total):
+            raise ProtocolError("invalid translation progress")
     return event
 
 
@@ -179,7 +188,7 @@ class JSONLDecoder:
                 if track in self.started:
                     raise ProtocolError("Track started twice")
                 self.started.add(track)
-            if name in {"stage_changed", "asr_progress"} and track not in self.started:
+            if name in {"stage_changed", "asr_progress", "translation_progress"} and track not in self.started:
                 raise ProtocolError("Track progress before start")
             self.revisions[track] = revision
             if event["event"] in {"track_finished", "track_failed", "track_cancelled", "track_not_started"}:

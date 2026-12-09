@@ -58,6 +58,25 @@ def test_streamlined_toolbar_select_all_expand_collapse_and_live_stage_counts(ap
         assert all(not window.tree.isExpanded(window.proxy.index(r, 0)) for r in range(window.proxy.rowCount()))
         assert len(window._expanded_work_ids) == 0
 
+        # 3b. Presentation filter & search changes must refresh expansion button enabled state
+        window.filter_combo.setCurrentIndex(window.filter_combo.findData("selected"))
+        window.deselect_all_button.click()
+        assert window.proxy.rowCount() == 0
+        assert not window.expand_all_button.isEnabled()
+        assert not window.collapse_all_button.isEnabled()
+        window.filter_combo.setCurrentIndex(window.filter_combo.findData("all"))
+        assert window.proxy.rowCount() == 2
+        assert window.expand_all_button.isEnabled()
+        assert window.collapse_all_button.isEnabled()
+
+        window.search_edit.setText("nonexistent-work-query")
+        assert window.proxy.rowCount() == 0
+        assert not window.expand_all_button.isEnabled()
+        window.search_edit.setText("")
+        assert window.proxy.rowCount() == 2
+        assert window.expand_all_button.isEnabled()
+        window.select_all_button.click()
+
         # 4. Live active-stage breakdown in footer and lock enforcement during run
         assert "設定：最多" in window.execution_label.text()
         run_id = str(uuid4())

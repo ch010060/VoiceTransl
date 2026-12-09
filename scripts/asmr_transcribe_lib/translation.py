@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -146,6 +146,7 @@ def translate_srt_to_simplified(
     max_retries: int = 2,
     context_lines: int = DEFAULT_HISTORY_MAX_LINES,
     translation_pool: SharedTranslationPool | None = None,
+    progress_callback: Callable[[int, int], None] | None = None,
 ) -> Path:
     source = Path(source_srt_path)
     target = Path(target_srt_path)
@@ -169,6 +170,7 @@ def translate_srt_to_simplified(
     abort_event = threading.Event()
     futures: list[Future[None]] = []
     executor: ThreadPoolExecutor | None = None
+    total_chunks = len(chunks)
 
     def _submit_helper(part: list[list[str]]) -> None:
         nonlocal executor
@@ -216,6 +218,9 @@ def translate_srt_to_simplified(
                 )
                 with local_lock:
                     all_pairs.append((chunk, translated))
+                    done_now = len(all_pairs)
+                if progress_callback is not None:
+                    progress_callback(done_now, total_chunks)
                 if context_lines > 0 and chunk:
                     history = (chunk[-context_lines:], translated[-context_lines:])
         except Exception:
@@ -227,6 +232,8 @@ def translate_srt_to_simplified(
 
     try:
         if chunks:
+            if progress_callback is not None:
+                progress_callback(0, total_chunks)
             pool_ctx = translation_pool.enter_file() if translation_pool is not None else nullcontext()
             with pool_ctx:
                 first_exc: Exception | None = None
