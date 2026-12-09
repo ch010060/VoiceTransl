@@ -198,9 +198,8 @@ def _run(plan, args, run_dir, stream, adapters, failure_context):
     def heartbeat():
         try:
             while not done.wait(1):
-                snapshot = store.snapshot()
-                active = sum(track.get("status") == "running" for track in snapshot["tracks"].values())
-                store.emit("heartbeat", payload={"last_seq": snapshot["last_seq"], "active_count": active})
+                last_seq, active = store.heartbeat_metrics()
+                store.emit("heartbeat", payload={"last_seq": last_seq, "active_count": active})
         except Exception:
             if not done.is_set():
                 failures.append("PROTOCOL_DELIVERY_FAILED")
