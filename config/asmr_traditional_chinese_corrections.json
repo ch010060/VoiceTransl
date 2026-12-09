@@ -26,6 +26,88 @@
       "wrong": "好惡，好惡心",
       "correct": "噁，好噁心",
       "note": "Variant before generic 惡心 replacement."
+    },
+    {
+      "wrong": "乾嘛",
+      "correct": "幹嘛",
+      "note": "OpenCC s2twp often converts 干嘛 to 乾嘛; Taiwan Traditional Chinese uses 幹嘛."
+    },
+    {
+      "wrong": "干嘛",
+      "correct": "幹嘛",
+      "note": "Unconverted simplified 干嘛 cleanup."
+    },
+    {
+      "wrong": "乾什麼",
+      "correct": "幹什麼",
+      "note": "OpenCC s2twp converts 干什么 to 乾什麼; Taiwan uses 幹什麼."
+    },
+    {
+      "wrong": "乾死你",
+      "correct": "幹死你",
+      "include_any": [
+        "肉棒",
+        "小穴",
+        "舒服",
+        "裡面",
+        "用力",
+        "快點",
+        "高潮"
+      ],
+      "note": "Adult context: OpenCC converts 干死你 to 乾死你."
+    },
+    {
+      "wrong": "被乾",
+      "correct": "被幹",
+      "include_any": [
+        "肉棒",
+        "小穴",
+        "舒服",
+        "裡面",
+        "用力",
+        "高潮"
+      ],
+      "note": "Adult context: OpenCC converts 被干 to 被幹."
+    },
+    {
+      "wrong": "這裏",
+      "correct": "這裡",
+      "note": "Standard Taiwan Traditional Chinese uses 裡."
+    },
+    {
+      "wrong": "那裏",
+      "correct": "那裡",
+      "note": "Standard Taiwan Traditional Chinese uses 裡."
+    },
+    {
+      "wrong": "哪裏",
+      "correct": "哪裡",
+      "note": "Standard Taiwan Traditional Chinese uses 裡."
+    },
+    {
+      "wrong": "為甚麼",
+      "correct": "為什麼",
+      "note": "Standard Taiwan Traditional Chinese uses 什麼."
+    },
+    {
+      "wrong": "甚麼",
+      "correct": "什麼",
+      "note": "Standard Taiwan Traditional Chinese uses 什麼."
+    },
+    {
+      "wrong": "占便宜",
+      "correct": "佔便宜",
+      "note": "Standard Taiwan Traditional Chinese uses 佔 for occupy/take advantage."
+    },
+    {
+      "wrong": "獨占",
+      "correct": "獨佔",
+      "note": "Standard Taiwan Traditional Chinese uses 佔 for possess/monopolize."
+    },
+    {
+      "wrong": "占有",
+      "correct": "佔有",
+      "note": "Standard Taiwan Traditional Chinese uses 佔 for possess."
     }
   ]
 }
