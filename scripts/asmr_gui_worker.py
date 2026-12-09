@@ -86,13 +86,15 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     # Imports are local so scan/preflight never instantiate backend models.
     if __package__ == "scripts":
         from .asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
-        from .asmr_transcribe_lib.translation import translate_srt_to_simplified
+        from .asmr_transcribe_lib.openai_compatible import probe_server_slots
+        from .asmr_transcribe_lib.translation import SharedTranslationPool, translate_srt_to_simplified
         from .asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from .asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
         from .asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
     else:
         from asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
-        from asmr_transcribe_lib.translation import translate_srt_to_simplified
+        from asmr_transcribe_lib.openai_compatible import probe_server_slots
+        from asmr_transcribe_lib.translation import SharedTranslationPool, translate_srt_to_simplified
         from asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
         from asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
@@ -102,9 +104,19 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
         def local_model(*args, **options):
             return WhisperModel(*args, local_files_only=True, **options)
         return run_kotoba_faster_whisper_transcription(**kwargs, whisper_model_cls=local_model)
-    def translate(source, target):
-        return translate_srt_to_simplified(source, target, base_url=settings["translate_api"],
-            model=settings["translate_model"], max_blocks=settings["translate_chunk_size"])
+    translator = None
+    if plan.mode == "full":
+        detected = probe_server_slots(settings["translate_api"])
+        max_slots = max(1, min(detected or 6, 16))
+        translation_pool = SharedTranslationPool(max_slots=max_slots)
+        def translate(source, target):
+            return translate_srt_to_simplified(
+                source, target, base_url=settings["translate_api"],
+                model=settings["translate_model"], max_blocks=settings["translate_chunk_size"],
+                translation_pool=translation_pool,
+            )
+        translate.close = translation_pool.close
+        translator = translate
     backend = settings["transcribe_backend"]
     if backend == "kotoba":
         transcriber = kotoba_local
@@ -122,7 +134,7 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     else:
         transcriber = strict_xxl_transcriber(plan, native_metadata)
     return {"transcriber": transcriber,
-            "translator": translate if plan.mode == "full" else None,
+            "translator": translator,
             "opencc_converter": convert_srt_file_opencc}
 
 
@@ -221,8 +233,10 @@ def _run(plan, args, run_dir, stream, adapters, failure_context):
                            cancel_token=token, normalization_store=store.record_normalization,
                            intermediate_store=store.intermediate_cleanup.capture, **selected)
     finally:
-        if selected and hasattr(selected.get("transcriber"), "close"):
-            selected["transcriber"].close()
+        if selected:
+            for key in ("transcriber", "translator"):
+                if hasattr(selected.get(key), "close"):
+                    selected[key].close()
         done.set()
         for thread in threads:
             thread.join(timeout=1)
