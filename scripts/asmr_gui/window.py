@@ -105,6 +105,21 @@ class TitleBar(QWidget):
         super().mouseDoubleClickEvent(event)
 
 
+_SETTINGS_SCHEMA_VERSION = 2
+
+
+def _migrate_saved_settings(saved: dict, version: int) -> tuple[dict, bool]:
+    """Upgrade legacy pre-optimization GUI defaults once without overriding explicit v2 choices."""
+    migrated = dict(saved)
+    changed = version < _SETTINGS_SCHEMA_VERSION
+    if version < _SETTINGS_SCHEMA_VERSION:
+        if migrated.get("transcribe_backend") == "xxl":
+            migrated["transcribe_backend"] = "native"
+        if migrated.get("parallel") == 5:
+            migrated["parallel"] = 7
+    return migrated, changed
+
+
 class BatchWindow(QMainWindow):
     def __init__(self, controller, parent=None):
         super().__init__(parent)
@@ -114,7 +129,14 @@ class BatchWindow(QMainWindow):
             try:
                 saved = json.loads(self.preferences.value("batch/settings", "{}"))
                 if isinstance(saved, dict) and saved:
-                    controller.apply_settings(saved, mode=controller.mode, limit=controller.limit)
+                    try:
+                        version = int(self.preferences.value("batch/settings_version", 0) or 0)
+                    except (TypeError, ValueError):
+                        version = 0
+                    saved, migrated = _migrate_saved_settings(saved, version)
+                    if controller.apply_settings(saved, mode=controller.mode, limit=controller.limit) and migrated:
+                        self.preferences.setValue("batch/settings", json.dumps(saved, ensure_ascii=False))
+                        self.preferences.setValue("batch/settings_version", _SETTINGS_SCHEMA_VERSION)
             except (TypeError, ValueError):
                 pass
         self._close_authorized = False
@@ -439,6 +461,7 @@ class BatchWindow(QMainWindow):
             values, mode, limit = dialog.values()
             if self.controller.apply_settings(values, mode=mode, limit=limit):
                 self.preferences.setValue("batch/settings", json.dumps(values, ensure_ascii=False))
+                self.preferences.setValue("batch/settings_version", _SETTINGS_SCHEMA_VERSION)
 
     def _settings_changed(self):
         self._footer_settings = default_settings()

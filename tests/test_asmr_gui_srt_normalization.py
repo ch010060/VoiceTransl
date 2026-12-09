@@ -42,7 +42,7 @@ def setup(tmp_path, mode="full", count=1, shared=False):
                 (directory / "variant" / ("Track01(SEcut)." + extension)).write_bytes(b"synthetic variant")
         else:
             (directory / "Track01.flac").write_bytes(b"synthetic audio")
-    plan = build_execution_plan(root, mode=mode, settings={"parallel": 5, "transcribe_parallel": 1})
+    plan = build_execution_plan(root, mode=mode, settings={"parallel": 7, "transcribe_parallel": 1})
     assert plan.executable
     stream = io.StringIO()
     store = RunStore(tmp_path / "run", str(uuid4()), plan, stream)

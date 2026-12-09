@@ -357,6 +357,7 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
     parser = build_parser()
     effective = vars(parser.parse_args(["--path", str(root)]))
     effective["transcribe_backend"] = "native"
+    effective["parallel"] = 7
     effective["keep_intermediate_files"] = False
     actions = {action.dest: action for action in parser._actions}
     for key, value in (settings or {}).items():
