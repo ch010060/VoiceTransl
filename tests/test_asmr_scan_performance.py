@@ -185,3 +185,51 @@ def test_start_inventory_validation_is_fresh_after_scan(tmp_path, change):
         path.unlink()
     with pytest.raises(gui_plan.PlanRejected):
         plan.assert_ready()
+
+
+def test_phase_scandir_index_eliminates_redundant_missing_stats_and_stays_phase_local(tmp_path, monkeypatch):
+    from scripts.asmr_transcribe_lib.scan_cache import is_known_missing, path_exists, scan_phase
+
+    root = tmp_path / "library"
+    work = root / "Work"
+    work.mkdir(parents=True)
+    for i in range(25):
+        (work / f"Track{i:02d}.wav").write_bytes(b"synthetic")
+
+    stat_calls = []
+    orig_stat = Path.stat
+    orig_lstat = Path.lstat
+
+    def spy_stat(self, *a, **kw):
+        stat_calls.append(self)
+        return orig_stat(self, *a, **kw)
+
+    def spy_lstat(self, *a, **kw):
+        stat_calls.append(self)
+        return orig_lstat(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "stat", spy_stat)
+    monkeypatch.setattr(Path, "lstat", spy_lstat)
+
+    plan = gui_plan.build_execution_plan(root, skip_existing_subtitles=True)
+    # 25 tracks have 200+ absent output/tmp paths; phase-local scandir must avoid statting absent leaves.
+    absent_stats = [p for p in stat_calls if p.name.endswith((".srt", ".tmp"))]
+    assert absent_stats == []
+    assert plan == gui_plan.build_execution_plan.__wrapped__(root, skip_existing_subtitles=True)
+
+    # Outside a scan phase, is_known_missing is always False and path_exists sees live creations immediately.
+    target = work / "Track00.srt"
+    assert not is_known_missing(target)
+    assert not path_exists(target)
+    target.write_text("1\n00:00:00,000 --> 00:00:01,000\nHi\n\n", encoding="utf-8")
+    assert path_exists(target)
+
+    @scan_phase
+    def check_inside_phase():
+        assert not is_known_missing(target)
+        assert is_known_missing(work / "Track01-transcribe.srt")
+        # Non-simple path with '..' must never be treated as known missing by the leaf shortcut.
+        assert not is_known_missing(work / ".." / "Work" / "Track01-transcribe.srt")
+
+    check_inside_phase()
+
