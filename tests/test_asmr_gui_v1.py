@@ -251,7 +251,8 @@ def test_v17_settings_draft_ok_cancel_reset(app):
     from scripts.asmr_gui.settings import SettingsDialog, default_settings
     defaults = default_settings()
     assert {key: defaults[key] for key in ("parallel", "transcribe_parallel", "transcribe_batch_size", "translate_chunk_size")} == {
-        "parallel": 5, "transcribe_parallel": 1, "transcribe_batch_size": 12, "translate_chunk_size": 20}
+        "parallel": 7, "transcribe_parallel": 1, "transcribe_batch_size": 12, "translate_chunk_size": 20}
+    assert defaults["transcribe_backend"] == "native"
     assert defaults["fast_transcribe"] is True
     assert defaults["keep_intermediate_files"] is False
     original = dict(defaults, parallel=8)
@@ -260,7 +261,7 @@ def test_v17_settings_draft_ok_cancel_reset(app):
     dialog.fields["keep_intermediate_files"].setChecked(True)
     assert dialog.values()[0]["parallel"] == 3
     dialog.reset_button.click()
-    assert dialog.values()[0]["parallel"] == 5
+    assert dialog.values()[0]["parallel"] == 7
     assert dialog.values()[0]["keep_intermediate_files"] is False
     assert original["parallel"] == 8
     dialog.reject()

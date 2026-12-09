@@ -14,6 +14,7 @@ def default_settings(root=".") -> dict:
     values = vars(build_parser().parse_args(["--path", str(root)]))
     return {**{key: value for key, value in values.items() if key not in _EXCLUDED},
             "transcribe_backend": "native",
+            "parallel": 7,
             "keep_intermediate_files": False}
 
 
