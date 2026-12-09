@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import threading
 
@@ -19,12 +19,73 @@ from .srt_utils import parse_srt_file, replace_block_text, validate_same_timing,
 DEFAULT_RETRY_STEP = 0.15
 
 
+class GpuPhaseGate:
+    """Writer-priority RW lock: GPU ASR runs exclusively while translation requests share GPU."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._active_readers = 0
+        self._writer_active = False
+        self._writers_waiting = 0
+
+    def is_writer_pending_or_active(self) -> bool:
+        with self._cond:
+            return self._writer_active or self._writers_waiting > 0
+
+    @contextmanager
+    def exclusive(self, cancel_token=None):
+        with self._cond:
+            self._writers_waiting += 1
+            acquired = False
+            try:
+                while self._writer_active or self._active_readers > 0:
+                    if cancel_token is not None:
+                        cancel_token.checkpoint()
+                    self._cond.wait(timeout=0.05)
+                if cancel_token is not None:
+                    cancel_token.checkpoint()
+                self._writer_active = True
+                acquired = True
+            finally:
+                self._writers_waiting -= 1
+                if not acquired:
+                    self._cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer_active = False
+                self._cond.notify_all()
+
+    @contextmanager
+    def shared(self):
+        with self._cond:
+            while self._writer_active or self._writers_waiting > 0:
+                self._cond.wait()
+            self._active_readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active_readers -= 1
+                if self._active_readers == 0:
+                    self._cond.notify_all()
+
+
 class SharedTranslationPool:
     """Shared keep-alive HTTP client and slot-aligned concurrency gate across files and chunks."""
 
-    def __init__(self, *, max_slots: int = 6, timeout: float = 120.0, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        max_slots: int = 6,
+        timeout: float = 120.0,
+        client: httpx.Client | None = None,
+        gpu_gate: GpuPhaseGate | None = None,
+    ) -> None:
         self.max_slots = max(1, int(max_slots))
         self.semaphore = threading.Semaphore(self.max_slots)
+        self.gpu_gate = gpu_gate
         self._owns_client = client is None
         limits = httpx.Limits(
             max_connections=self.max_slots + 2,
@@ -33,6 +94,7 @@ class SharedTranslationPool:
         self.client = client or httpx.Client(timeout=timeout, limits=limits)
         self._lock = threading.Lock()
         self._active_files = 0
+        self._active_workers = 0
 
     @contextmanager
     def enter_file(self):
@@ -44,6 +106,29 @@ class SharedTranslationPool:
         finally:
             with self._lock:
                 self._active_files -= 1
+
+    def acquire_primary_worker(self) -> None:
+        with self._lock:
+            self._active_workers += 1
+
+    def claim_extra_workers(self, remaining_chunks: int) -> int:
+        if remaining_chunks < 2:
+            return 0
+        if self.gpu_gate is not None and self.gpu_gate.is_writer_pending_or_active():
+            return 0
+        with self._lock:
+            free = self.max_slots - self._active_workers
+            if free <= 0:
+                return 0
+            active_files = max(1, self._active_files)
+            share = (free + active_files - 1) // active_files
+            extra = min(remaining_chunks - 1, free, share)
+            self._active_workers += extra
+            return extra
+
+    def release_worker(self) -> None:
+        with self._lock:
+            self._active_workers -= 1
 
     def close(self) -> None:
         if self._owns_client:
@@ -77,42 +162,99 @@ def translate_srt_to_simplified(
     owns_client = client is None and translation_pool is None
     active_client = client or (translation_pool.client if translation_pool is not None else httpx.Client(timeout=120.0))
     semaphore = translation_pool.semaphore if translation_pool is not None else None
+    gpu_gate = translation_pool.gpu_gate if translation_pool is not None else None
 
-    def run_slice(slice_chunks: list[list[str]]) -> list[tuple[list[str], list[str]]]:
-        pairs: list[tuple[list[str], list[str]]] = []
-        history: tuple[list[str], list[str]] | None = None
-        for chunk in slice_chunks:
-            translated = _translate_chunk_resilient(
-                chunk,
-                base_url=base_url,
-                model=model,
-                client=active_client,
-                max_retries=max_retries,
-                history=history if context_lines > 0 else None,
-                context_lines=context_lines,
-                semaphore=semaphore,
-            )
-            pairs.append((chunk, translated))
-            if context_lines > 0 and chunk:
-                history = (chunk[-context_lines:], translated[-context_lines:])
-        return pairs
+    all_pairs: list[tuple[list[str], list[str]]] = []
+    local_lock = threading.Lock()
+    abort_event = threading.Event()
+    futures: list[Future[None]] = []
+    executor: ThreadPoolExecutor | None = None
+
+    def _submit_helper(part: list[list[str]]) -> None:
+        nonlocal executor
+        with local_lock:
+            if executor is None:
+                assert translation_pool is not None
+                executor = ThreadPoolExecutor(
+                    max_workers=translation_pool.max_slots,
+                    thread_name_prefix="asmr-translate",
+                )
+            futures.append(executor.submit(run_range, part))
+
+    def run_range(range_chunks: list[list[str]]) -> None:
+        try:
+            history: tuple[list[str], list[str]] | None = None
+            remaining = list(range_chunks)
+            while remaining:
+                if abort_event.is_set():
+                    return
+                if translation_pool is not None and len(remaining) >= 2:
+                    extra = translation_pool.claim_extra_workers(len(remaining))
+                    if extra > 0:
+                        parts = _partition_contiguous(remaining, extra + 1)
+                        remaining = parts[0]
+                        submitted = 0
+                        try:
+                            for part in parts[1:]:
+                                _submit_helper(part)
+                                submitted += 1
+                        except Exception:
+                            for _ in range(extra - submitted):
+                                translation_pool.release_worker()
+                            raise
+                chunk = remaining.pop(0)
+                translated = _translate_chunk_resilient(
+                    chunk,
+                    base_url=base_url,
+                    model=model,
+                    client=active_client,
+                    max_retries=max_retries,
+                    history=history if context_lines > 0 else None,
+                    context_lines=context_lines,
+                    semaphore=semaphore,
+                    gpu_gate=gpu_gate,
+                )
+                with local_lock:
+                    all_pairs.append((chunk, translated))
+                if context_lines > 0 and chunk:
+                    history = (chunk[-context_lines:], translated[-context_lines:])
+        except Exception:
+            abort_event.set()
+            raise
+        finally:
+            if translation_pool is not None:
+                translation_pool.release_worker()
 
     try:
-        if translation_pool is not None and len(chunks) > 1:
-            with translation_pool.enter_file() as slice_budget:
-                workers = max(1, min(len(chunks), slice_budget))
-                if workers == 1:
-                    all_pairs = run_slice(chunks)
-                else:
-                    slices = _partition_contiguous(chunks, workers)
-                    with ThreadPoolExecutor(max_workers=len(slices), thread_name_prefix="asmr-translate") as executor:
-                        futures = [executor.submit(run_slice, part) for part in slices]
-                        all_pairs = [pair for fut in futures for pair in fut.result()]
-        elif translation_pool is not None:
-            with translation_pool.enter_file():
-                all_pairs = run_slice(chunks)
-        else:
-            all_pairs = run_slice(chunks)
+        if chunks:
+            pool_ctx = translation_pool.enter_file() if translation_pool is not None else nullcontext()
+            with pool_ctx:
+                first_exc: Exception | None = None
+                try:
+                    if translation_pool is not None:
+                        translation_pool.acquire_primary_worker()
+                    try:
+                        run_range(chunks)
+                    except Exception as exc:
+                        first_exc = exc
+                    idx = 0
+                    while True:
+                        with local_lock:
+                            if idx >= len(futures):
+                                break
+                            fut = futures[idx]
+                            idx += 1
+                        try:
+                            fut.result()
+                        except Exception as exc:
+                            abort_event.set()
+                            if first_exc is None:
+                                first_exc = exc
+                finally:
+                    if executor is not None:
+                        executor.shutdown(wait=True)
+                if first_exc is not None:
+                    raise first_exc
 
         for chunk, translated in all_pairs:
             translations.update(zip(chunk, translated))
@@ -145,6 +287,7 @@ def _translate_chunk_resilient(
     history: tuple[Sequence[str], Sequence[str]] | None = None,
     context_lines: int = 0,
     semaphore: threading.Semaphore | None = None,
+    gpu_gate: GpuPhaseGate | None = None,
 ) -> list[str]:
     try:
         retry_kwargs = {}
@@ -152,6 +295,8 @@ def _translate_chunk_resilient(
             retry_kwargs["history"] = history
         if semaphore is not None:
             retry_kwargs["semaphore"] = semaphore
+        if gpu_gate is not None:
+            retry_kwargs["gpu_gate"] = gpu_gate
         return _translate_chunk_with_retry(
             texts,
             base_url=base_url,
@@ -175,6 +320,7 @@ def _translate_chunk_resilient(
             history=None,
             context_lines=0,
             semaphore=semaphore,
+            gpu_gate=gpu_gate,
         )
         right_out = _translate_chunk_resilient(
             right_src,
@@ -185,6 +331,7 @@ def _translate_chunk_resilient(
             history=None,
             context_lines=0,
             semaphore=semaphore,
+            gpu_gate=gpu_gate,
         )
         return left_out + right_out
 
@@ -198,14 +345,18 @@ def _translate_chunk_with_retry(
     max_retries: int,
     history: tuple[Sequence[str], Sequence[str]] | None = None,
     semaphore: threading.Semaphore | None = None,
+    gpu_gate: GpuPhaseGate | None = None,
 ) -> list[str]:
     last_error: OpenAICompatibleError | None = None
     for attempt in range(max_retries):
         try:
             # Raise the penalty and drop prior history on retry so a degenerate loop is not replayed.
             effective_history = history if attempt == 0 else None
-            if semaphore is not None:
-                with semaphore:
+            sem_ctx = semaphore if semaphore is not None else nullcontext()
+            gate_ctx = gpu_gate.shared() if gpu_gate is not None else nullcontext()
+            # Acquire semaphore outside gpu_gate so a waiting ASR writer drains only active HTTP calls.
+            with sem_ctx:
+                with gate_ctx:
                     return chat_completion_json_array(
                         base_url=base_url,
                         model=model,
@@ -214,14 +365,6 @@ def _translate_chunk_with_retry(
                         frequency_penalty=DEFAULT_FREQUENCY_PENALTY + DEFAULT_RETRY_STEP * attempt,
                         history=effective_history,
                     )
-            return chat_completion_json_array(
-                base_url=base_url,
-                model=model,
-                texts=texts,
-                client=client,
-                frequency_penalty=DEFAULT_FREQUENCY_PENALTY + DEFAULT_RETRY_STEP * attempt,
-                history=effective_history,
-            )
         except OpenAICompatibleError as exc:
             last_error = exc
     assert last_error is not None

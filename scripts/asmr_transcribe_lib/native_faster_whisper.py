@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -281,6 +282,7 @@ class PersistentNativeTranscriber:
         batched_pipeline_cls: Callable[..., Any] | None = None,
         audio_decoder: Callable[[Path], Any] | None = None,
         vad_clipper: Callable[[Any, float], list[dict[str, float]]] | None = None,
+        gpu_gate=None,
     ) -> None:
         self._project_root = Path(project_root).resolve()
         self._cancel_token = cancel_token
@@ -291,6 +293,7 @@ class PersistentNativeTranscriber:
         self._batched_pipeline_cls = batched_pipeline_cls
         self._audio_decoder = audio_decoder or _default_decode_audio
         self._vad_clipper = vad_clipper
+        self._gpu_gate = gpu_gate
 
         self._lock = threading.Lock()
         self._vad_lock = threading.Lock()
@@ -440,7 +443,6 @@ class PersistentNativeTranscriber:
                     kwargs["clip_timestamps"] = clips
                 else:
                     kwargs["vad_filter"] = config.vad_filter
-                segments_iter, _info = pipeline.transcribe(prepared.waveform, **kwargs)
             else:
                 kwargs = {
                     "language": config.language,
@@ -451,23 +453,33 @@ class PersistentNativeTranscriber:
                 }
                 if config.initial_prompt is not None:
                     kwargs["initial_prompt"] = config.initial_prompt
-                segments_iter, _info = model.transcribe(prepared.waveform, **kwargs)
 
-            collected = []
-            last_report = 0.0
-            total_s = prepared.duration_s
-            for seg in segments_iter:
-                self._checkpoint()
-                collected.append(seg)
-                if transcription_progress_callback is not None and total_s > 0:
-                    now = time.monotonic()
-                    current_s = min(max(0.0, float(getattr(seg, "end", 0.0))), total_s)
-                    if now - last_report >= _PROGRESS_MIN_INTERVAL_S:
-                        last_report = now
-                        transcription_progress_callback(min(current_s / total_s, 1.0), current_s, total_s)
+            gpu_ctx = (
+                self._gpu_gate.exclusive(self._cancel_token)
+                if self._gpu_gate is not None
+                else nullcontext()
+            )
+            with gpu_ctx:
+                if config.batched:
+                    segments_iter, _info = pipeline.transcribe(prepared.waveform, **kwargs)
+                else:
+                    segments_iter, _info = model.transcribe(prepared.waveform, **kwargs)
 
-            if transcription_progress_callback is not None and total_s > 0 and collected:
-                transcription_progress_callback(1.0, total_s, total_s)
+                collected = []
+                last_report = 0.0
+                total_s = prepared.duration_s
+                for seg in segments_iter:
+                    self._checkpoint()
+                    collected.append(seg)
+                    if transcription_progress_callback is not None and total_s > 0:
+                        now = time.monotonic()
+                        current_s = min(max(0.0, float(getattr(seg, "end", 0.0))), total_s)
+                        if now - last_report >= _PROGRESS_MIN_INTERVAL_S:
+                            last_report = now
+                            transcription_progress_callback(min(current_s / total_s, 1.0), current_s, total_s)
+
+                if transcription_progress_callback is not None and total_s > 0 and collected:
+                    transcription_progress_callback(1.0, total_s, total_s)
 
             self._checkpoint()
             srt_text = segments_to_srt_xxl_style(collected)
