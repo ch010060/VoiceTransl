@@ -329,11 +329,14 @@ class RunStore:
             if track:
                 track.update(revision=record["track_revision"], status=status, stage=stage)
             self.state["last_seq"] = record["seq"]
-            self._save_state()
+            is_heartbeat = event == "heartbeat"
+            if not is_heartbeat:
+                self._save_state()
             with (self.run_dir / "events.jsonl").open("ab") as journal:
                 journal.write(encoded)
                 journal.flush()
-                os.fsync(journal.fileno())
+                if not is_heartbeat:
+                    os.fsync(journal.fileno())
             self.stream.write(encoded.decode("utf-8"))
             self.stream.flush()
             # Human logs are optional presentation; protocol/receipt I/O above
@@ -510,6 +513,12 @@ class RunStore:
                 else:
                     self._pending_cleanup.pop(work_id, None)
             return entry
+
+    def heartbeat_metrics(self) -> tuple[int, int]:
+        """Read-only in-memory sequence and active count for 1 Hz liveness heartbeats."""
+        with self.lock:
+            active = sum(track.get("status") == "running" for track in self.state["tracks"].values())
+            return self.state["last_seq"], active
 
     def snapshot(self) -> dict:
         with self.lock:
