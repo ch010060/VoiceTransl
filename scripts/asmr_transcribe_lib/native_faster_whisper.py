@@ -416,8 +416,14 @@ class PersistentNativeTranscriber:
             if config.batched:
                 clips = prepared.clips
                 if clips is not None and len(clips) == 0 and prepared.duration_s > 0:
-                    # Fallback window so silent/quiet tracks still go through Whisper instead of raising.
-                    clips = [{"start": 0.0, "end": min(prepared.duration_s, chunk_length)}]
+                    # Cover the full waveform in bounded windows so quiet/whispered tracks are not truncated.
+                    step = max(1.0, min(chunk_length, 29.0))
+                    clips = []
+                    cursor = 0.0
+                    while cursor < prepared.duration_s:
+                        end = min(prepared.duration_s, cursor + step)
+                        clips.append({"start": cursor, "end": end})
+                        cursor = end
                 kwargs: dict[str, Any] = {
                     "language": config.language,
                     "batch_size": config.batch_size,

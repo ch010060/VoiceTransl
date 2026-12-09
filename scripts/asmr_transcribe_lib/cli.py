@@ -15,6 +15,7 @@ from .local_faster_whisper import (
     preflight_faster_whisper_model,
     run_faster_whisper_transcription,
 )
+from .native_faster_whisper import PersistentNativeTranscriber, resolve_local_ct2_model_dir
 from .kotoba_faster_whisper import (
     DEFAULT_KOTOBA_MODEL,
     KotobaFasterWhisperConfig,
@@ -117,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Faster-Whisper executable: {exe_display}")
     print(f"Faster-Whisper command template (display only): {_safe_for_stdout(_truncate_text(_read_command_template(faster_whisper_param), 120))}")
     print(f"Transcription model: {effective_transcribe_model}")
-    if args.transcribe_backend == "xxl":
+    if args.transcribe_backend in {"xxl", "native"}:
         preset_label = f"batched (batch_size={args.transcribe_batch_size}, sentence=True, chunk_length={FAST_CHUNK_LENGTH})" if args.fast_transcribe else "sequential"
         print(f"Transcription preset: {preset_label}")
     effective_prompt = _effective_initial_prompt(args.initial_prompt, args.no_asmr_prompt)
@@ -141,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             preflight_model(args.translate_api, args.translate_model)
             print("Preflight translation API: OK")
         transcriber = None
+        native_transcriber = None
         if args.transcribe_backend == "kotoba":
             preflight_kotoba_faster_whisper()
             print("Preflight kotoba python faster-whisper: OK")
@@ -153,6 +155,35 @@ def main(argv: list[str] | None = None) -> int:
                 condition_on_previous_text=False,
             )
             transcriber = run_kotoba_faster_whisper_transcription
+        elif args.transcribe_backend == "native":
+            local_model_folder = resolve_local_ct2_model_dir(project_root, effective_transcribe_model)
+            if local_model_folder is None:
+                raise FileNotFoundError(
+                    f"Local CTranslate2 Whisper model directory not found for '{effective_transcribe_model}'"
+                )
+            print(f"Preflight native CT2 model: {_display_project_path(local_model_folder, project_root)}")
+            effective_prompt = _effective_initial_prompt(args.initial_prompt, args.no_asmr_prompt)
+            config = FasterWhisperConfig(
+                model=effective_transcribe_model,
+                language=args.src_lang,
+                compute_type=args.transcribe_compute_type,
+                model_dir=find_faster_whisper_model_dir(project_root),
+                batched=args.fast_transcribe,
+                batch_size=args.transcribe_batch_size,
+                sentence=args.fast_transcribe,
+                chunk_length=FAST_CHUNK_LENGTH if args.fast_transcribe else None,
+                initial_prompt=effective_prompt,
+                reprompt=effective_prompt is not None,
+            )
+            prefetch_paths = [
+                task.audio_path
+                for task in tasks
+                if task.status == "queued" and task.action == "process" and not task.transcribe_srt_path.exists()
+            ]
+            native_transcriber = PersistentNativeTranscriber(
+                project_root=project_root,
+                prefetch_paths=prefetch_paths,
+            )
         else:
             faster_whisper_exe = preflight_faster_whisper(project_root)
             print(f"Preflight faster-whisper: {_display_project_path(faster_whisper_exe, project_root)}")
@@ -197,6 +228,22 @@ def main(argv: list[str] | None = None) -> int:
                 progress.mark_translating(idx)
             return result
 
+        def _native_transcriber(*, audio_path, transcribe_srt_path, project_root, config):
+            idx = _audio_to_idx.get(Path(audio_path))
+            def _on_progress(ratio: float, cur: float, tot: float) -> None:
+                if idx is not None:
+                    progress.update_transcription_progress(idx, ratio, cur, tot)
+            result = native_transcriber(
+                audio_path=audio_path,
+                transcribe_srt_path=transcribe_srt_path,
+                project_root=project_root,
+                config=config,
+                transcription_progress_callback=_on_progress,
+            )
+            if idx is not None and not args.transcribe_only:
+                progress.mark_translating(idx)
+            return result
+
         progress.render()
 
         def translator(source_srt_path: Path, target_srt_path: Path) -> Path:
@@ -208,18 +255,22 @@ def main(argv: list[str] | None = None) -> int:
                 max_blocks=args.translate_chunk_size,
             )
 
-        results = run_tasks(
-            tasks,
-            project_root=project_root,
-            faster_whisper_config=config,
-            translator=None if args.transcribe_only else translator,
-            transcriber=transcriber or _xxl_transcriber,
-            limit=args.limit,
-            parallel=args.parallel,
-            transcribe_parallel=args.transcribe_parallel,
-            progress_callback=progress.update,
-        )
-        progress.stop()
+        try:
+            results = run_tasks(
+                tasks,
+                project_root=project_root,
+                faster_whisper_config=config,
+                translator=None if args.transcribe_only else translator,
+                transcriber=transcriber or (_native_transcriber if native_transcriber is not None else _xxl_transcriber),
+                limit=args.limit,
+                parallel=args.parallel,
+                transcribe_parallel=args.transcribe_parallel,
+                progress_callback=progress.update,
+            )
+        finally:
+            if native_transcriber is not None:
+                native_transcriber.close()
+            progress.stop()
         print_results_summary(results)
         return 0
     except Exception as exc:

@@ -234,14 +234,18 @@ def test_persistent_native_transcriber_silent_vad_fallback_and_sequential_mode(t
         project_root=tmp_path,
         whisper_model_cls=FakeModel,
         batched_pipeline_cls=FakePipeline,
-        audio_decoder=lambda _p: np.zeros(16000 * 3, dtype=np.float32),
-        vad_clipper=lambda _w, _c: [],  # 0 VAD clips must trigger fallback clip
+        audio_decoder=lambda _p: np.zeros(16000 * 55, dtype=np.float32),
+        vad_clipper=lambda _w, _c: [],  # 0 VAD clips must cover full waveform in bounded windows
     )
     try:
         batched_cfg = FasterWhisperConfig(model="faster-whisper-large-v3", language="ja", batched=True, batch_size=12, chunk_length=20)
         out1 = transcriber(audio_path=audio, transcribe_srt_path=tmp_path / "b.srt", project_root=tmp_path, config=batched_cfg)
         validate_srt(out1)
-        assert seen_batched[0]["clip_timestamps"] == [{"start": 0.0, "end": 3.0}]
+        assert seen_batched[0]["clip_timestamps"] == [
+            {"start": 0.0, "end": 20.0},
+            {"start": 20.0, "end": 40.0},
+            {"start": 40.0, "end": 55.0},
+        ]
 
         seq_cfg = FasterWhisperConfig(model="faster-whisper-large-v3", language="ja", batched=False)
         out2 = transcriber(audio_path=audio, transcribe_srt_path=tmp_path / "s.srt", project_root=tmp_path, config=seq_cfg)
@@ -249,6 +253,37 @@ def test_persistent_native_transcriber_silent_vad_fallback_and_sequential_mode(t
         assert len(seen_seq) == 1
     finally:
         transcriber.close()
+
+
+def test_cli_native_backend_uses_persistent_transcriber_and_closes(tmp_path, monkeypatch):
+    from scripts.asmr_transcribe_lib import cli
+
+    work = tmp_path / "lib" / "work1"
+    work.mkdir(parents=True)
+    audio = work / "track01.wav"
+    audio.write_bytes(b"wav")
+    model_dir = _make_ct2_model_dir(tmp_path / "proj")
+    events = []
+
+    class FakeNative:
+        def __init__(self, *, project_root, prefetch_paths=(), **_kw):
+            events.append(("init", len(prefetch_paths)))
+
+        def __call__(self, *, audio_path, transcribe_srt_path, **_kw):
+            events.append(("call", Path(audio_path).name))
+            Path(transcribe_srt_path).write_text("1\n00:00:00,000 --> 00:00:01,000\nテスト。\n", encoding="utf-8")
+            return Path(transcribe_srt_path)
+
+        def close(self):
+            events.append(("close", None))
+
+    monkeypatch.setattr(cli, "resolve_local_ct2_model_dir", lambda _root, _model: model_dir)
+    monkeypatch.setattr(cli, "preflight_faster_whisper", lambda *_a, **_kw: pytest.fail("native CLI must not require xxl exe"))
+    monkeypatch.setattr(cli, "PersistentNativeTranscriber", FakeNative)
+
+    exit_code = cli.main(["--path", str(tmp_path / "lib"), "--execute", "--transcribe_only", "--transcribe_backend", "native"])
+    assert exit_code == 0
+    assert events == [("init", 1), ("call", "track01.wav"), ("close", None)]
 
 
 def test_persistent_native_transcriber_cancellation_leaves_no_partial_srt(tmp_path):
