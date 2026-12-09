@@ -35,7 +35,7 @@ def discover_audio_tasks(root: Path | str) -> list[AudioTask]:
     for work_dir in work_dirs:
         tasks.extend(_discover_work_tasks(root_path, work_dir, work_dir.name))
 
-    root_entry_names = {os.path.normcase(entry.name) for entry in root_entries}
+    root_entry_names = {entry.name.casefold() for entry in root_entries}
     root_audio_files = sorted(
         [Path(entry.path) for entry in root_entries if entry.is_file(follow_symlinks=True) and _is_audio(Path(entry.path))],
         key=lambda path: path.name.casefold(),
@@ -58,7 +58,7 @@ def _discover_work_tasks(root_path: Path, work_dir: Path, work_name: str) -> lis
         except OSError:
             continue
         record_dir_entries(current, entries)
-        dir_names[current] = {os.path.normcase(entry.name) for entry in entries}
+        dir_names[current] = {entry.name.casefold() for entry in entries}
         subdirs = []
         for entry in entries:
             try:
@@ -303,7 +303,7 @@ def _build_task(
 
     present = dir_names.get(audio_path.parent) if dir_names is not None else None
     final_exists = (
-        (os.path.normcase(final_srt_path.name) in present and final_srt_path.exists())
+        (final_srt_path.name.casefold() in present and final_srt_path.exists())
         if present is not None
         else path_exists(final_srt_path)
     )
@@ -342,11 +342,11 @@ def _is_audio(path: Path) -> bool:
 def _find_existing_alternate_subtitle(audio_path: Path, *, present: set[str] | None = None) -> Path | None:
     for suffix in ALTERNATE_SUBTITLE_EXTENSIONS:
         candidate = audio_path.with_suffix(suffix)
-        if present is None or os.path.normcase(candidate.name) in present:
+        if present is None or candidate.name.casefold() in present:
             if candidate.exists():
                 return candidate
         upper_candidate = audio_path.with_suffix(suffix.upper())
-        if present is None or os.path.normcase(upper_candidate.name) in present:
+        if present is None or upper_candidate.name.casefold() in present:
             if upper_candidate.exists():
                 return upper_candidate
     return None

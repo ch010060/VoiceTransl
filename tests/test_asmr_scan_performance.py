@@ -227,6 +227,9 @@ def test_phase_scandir_index_eliminates_redundant_missing_stats_and_stays_phase_
     @scan_phase
     def check_inside_phase():
         assert not is_known_missing(target)
+        # Case-variant spelling must never be reported as known-missing even when os.path.normcase is identity (POSIX).
+        monkeypatch.setattr(os.path, "normcase", lambda p: p)
+        assert not is_known_missing(work / "Track00.SRT")
         assert is_known_missing(work / "Track01-transcribe.srt")
         # Non-simple path with '..' must never be treated as known missing by the leaf shortcut.
         assert not is_known_missing(work / ".." / "Work" / "Track01-transcribe.srt")

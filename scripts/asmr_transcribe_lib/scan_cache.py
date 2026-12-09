@@ -18,8 +18,9 @@ class _Phase:
         self.path_keys: dict[str, str] = {}
         self.subtitles = {}
         self.groups = {}
-        # Maps normcase(parent_str) -> dict[normcase(name), tuple[actual_name, is_plain_file]] | None
+        # Maps normcase(parent_str) -> dict[casefold(name), tuple[actual_name, is_plain_file]] | None
         self.dir_entries: dict[str, dict[str, tuple[str, bool]] | None] = {}
+        self.dir_names: dict[str, list[str] | None] = {}
 
 
 def current_phase():
@@ -72,17 +73,22 @@ def _dir_entries(phase: _Phase, parent: Path) -> dict[str, tuple[str, bool]] | N
     if key not in phase.dir_entries:
         try:
             entries: dict[str, tuple[str, bool]] = {}
+            names: list[str] = []
             with os.scandir(parent) as it:
                 for entry in it:
-                    norm = os.path.normcase(entry.name)
-                    # If a case-sensitive dir ever collides on normcase, disable shortcut for that name.
-                    if norm in entries:
-                        entries[norm] = (entry.name, False)
+                    names.append(entry.name)
+                    # Index by casefold() so absence is sound on both case-sensitive and
+                    # case-insensitive filesystems (Windows NTFS, macOS APFS, SMB).
+                    folded = entry.name.casefold()
+                    if folded in entries:
+                        entries[folded] = (entry.name, False)
                     else:
-                        entries[norm] = (entry.name, _entry_is_plain_file(entry))
+                        entries[folded] = (entry.name, _entry_is_plain_file(entry))
             phase.dir_entries[key] = entries
+            phase.dir_names[key] = names
         except OSError:
             phase.dir_entries[key] = None
+            phase.dir_names[key] = None
     return phase.dir_entries[key]
 
 
@@ -95,13 +101,16 @@ def record_dir_entries(parent: Path, entries: list[os.DirEntry]) -> None:
     if key in phase.dir_entries:
         return
     table: dict[str, tuple[str, bool]] = {}
+    names: list[str] = []
     for entry in entries:
-        norm = os.path.normcase(entry.name)
-        if norm in table:
-            table[norm] = (entry.name, False)
+        names.append(entry.name)
+        folded = entry.name.casefold()
+        if folded in table:
+            table[folded] = (entry.name, False)
         else:
-            table[norm] = (entry.name, _entry_is_plain_file(entry))
+            table[folded] = (entry.name, _entry_is_plain_file(entry))
     phase.dir_entries[key] = table
+    phase.dir_names[key] = names
 
 
 def phase_dir_names(parent: Path) -> list[str] | None:
@@ -109,21 +118,20 @@ def phase_dir_names(parent: Path) -> list[str] | None:
     phase = _active.get()
     if phase is None:
         return None
-    entries = _dir_entries(phase, parent)
-    if entries is None:
+    if _dir_entries(phase, parent) is None:
         return None
-    return [name for name, _plain in entries.values()]
+    return phase.dir_names.get(os.path.normcase(os.fspath(parent)))
 
 
 def is_known_missing(path: Path) -> bool:
-    """True only when a phase-local scandir of path.parent proved no entry with this name exists."""
+    """True only when a phase-local scandir proved no entry matches path.name even case-insensitively."""
     phase = _active.get()
     if phase is None or not _is_simple_leaf(path):
         return False
     entries = _dir_entries(phase, path.parent)
     if entries is None:
         return False
-    return os.path.normcase(path.name) not in entries
+    return path.name.casefold() not in entries
 
 
 def path_exists(path: Path) -> bool:
@@ -170,10 +178,10 @@ def resolved_path(path: Path) -> Path:
     if _is_simple_leaf(path):
         entries = _dir_entries(phase, path.parent)
         if entries is not None:
-            hit = entries.get(os.path.normcase(path.name))
+            hit = entries.get(path.name.casefold())
             if hit is None:
                 resolved = resolved_path(path.parent) / path.name
-            elif hit[1]:
+            elif hit[1] and (_IS_NT or path.name == hit[0]):
                 resolved = resolved_path(path.parent) / hit[0]
         else:
             try:
