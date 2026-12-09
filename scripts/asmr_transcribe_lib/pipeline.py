@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -168,6 +168,7 @@ def run_tasks(
     task_processor: Callable[..., TaskResult] | None = None,
     defer_task: Callable[[AudioTask], bool] | None = None,
     task_dependencies: dict[Path, tuple[Path, ...]] | None = None,
+    ready_order: Sequence[int] | None = None,
 ) -> list[TaskResult]:
     if parallel < 1:
         raise ValueError("parallel must be >= 1")
@@ -182,7 +183,8 @@ def run_tasks(
                 index, tasks[index], progress_callback, project_root=project_root,
                 faster_whisper_config=faster_whisper_config, transcriber=transcriber,
                 transcribe_semaphore=transcribe_semaphore, translator=translator,
-                opencc_converter=opencc_converter, task_processor=task_processor))
+                opencc_converter=opencc_converter, task_processor=task_processor),
+            ready_order=ready_order)
     if parallel == 1:
         return _run_tasks_sequential(
             tasks,
@@ -283,7 +285,7 @@ def run_tasks(
     return [result for _index, result in sorted(indexed_results, key=lambda item: item[0])]
 
 
-def _run_dependency_ready(tasks, dependencies, parallel, tick, process):
+def _run_dependency_ready(tasks, dependencies, parallel, tick, process, *, ready_order: Sequence[int] | None = None):
     """GUI opt-in to the existing pipeline; at most parallel active Futures.
 
     A Future completes only after its processor has validated/published its
@@ -300,7 +302,13 @@ def _run_dependency_ready(tasks, dependencies, parallel, tick, process):
         remaining[index] = len(set(required))
         for source in set(required):
             dependents[indexes[source]].append(index)
-    ready = deque(index for index in range(len(tasks)) if not remaining[index])
+    if ready_order is None:
+        initial_order = range(len(tasks))
+    else:
+        initial_order = list(ready_order)
+        if len(initial_order) != len(tasks) or set(initial_order) != set(range(len(tasks))):
+            raise ValueError("ready_order must be a permutation of planned task indices")
+    ready = deque(index for index in initial_order if not remaining[index])
     # Validate the whole DAG before executing any task, without blocking workers.
     check, counts, visited = deque(ready), dict(remaining), 0
     while check:

@@ -85,6 +85,7 @@ def protocol_streams():
 def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     # Imports are local so scan/preflight never instantiate backend models.
     if __package__ == "scripts":
+        from .asmr_transcribe_lib.gui_execution import ordered_execution_tracks
         from .asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
         from .asmr_transcribe_lib.openai_compatible import probe_server_slots
         from .asmr_transcribe_lib.translation import SharedTranslationPool, translate_srt_to_simplified
@@ -92,6 +93,7 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
         from .asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
         from .asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
     else:
+        from asmr_transcribe_lib.gui_execution import ordered_execution_tracks
         from asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
         from asmr_transcribe_lib.openai_compatible import probe_server_slots
         from asmr_transcribe_lib.translation import SharedTranslationPool, translate_srt_to_simplified
@@ -123,7 +125,7 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     elif backend == "native":
         prefetch_paths = [
             track.task.audio_path
-            for track in plan.planned_tracks
+            for track in ordered_execution_tracks(plan)
             if track.task.action == "process" and not track.task.transcribe_srt_path.exists()
         ]
         transcriber = PersistentNativeTranscriber(

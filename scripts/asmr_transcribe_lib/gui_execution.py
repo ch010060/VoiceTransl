@@ -11,7 +11,7 @@ from pathlib import Path
 import shutil
 import threading
 
-from .gui_plan import (ExecutionPlan, Provenance, file_stamp, is_existing_subtitle_skip,
+from .gui_plan import (ExecutionPlan, PlannedTrack, Provenance, file_stamp, is_existing_subtitle_skip,
                        make_provenance, path_key, validate_srt)
 from .local_faster_whisper import FasterWhisperConfig, find_faster_whisper_model_dir, run_faster_whisper_transcription
 from .pipeline import TaskResult, process_audio_task, run_tasks
@@ -19,6 +19,104 @@ from .runtime import CancellationToken, ObserverError, PipelineCancelled, Pipeli
 from .gui_errors import ExecutionFailure, failure_record, srt_failure
 from .srt_normalization import normalize_srt_bytes, TimestampOrderError, WARNING_CODE, FALLBACK_WARNING_CODE
 from .work_prompt import build_work_initial_prompt
+
+
+_BYTES_PER_SECOND_BY_EXT = {
+    ".wav": 176400.0,
+    ".flac": 100000.0,
+    ".mp3": 24000.0,
+    ".m4a": 24000.0,
+    ".ogg": 24000.0,
+    ".opus": 16000.0,
+    ".aac": 24000.0,
+}
+
+
+def _estimated_duration_seconds(track: PlannedTrack) -> float:
+    size_bytes = track.source_stamp[3] if len(track.source_stamp) >= 4 and isinstance(track.source_stamp[3], (int, float)) else 0
+    bps = _BYTES_PER_SECOND_BY_EXT.get(track.task.audio_path.suffix.lower(), 100000.0)
+    return float(size_bytes) / bps
+
+
+def ordered_execution_tracks(plan: ExecutionPlan) -> list[PlannedTrack]:
+    """Order ready tracks per Work (1 shortest warmup -> LPT descending) without crossing Work boundaries.
+
+    Preserves Work-scoped intermediate cleanup and frozen plan identity while minimizing
+    both Sakura cold-start bubbles and long-track translation tails.
+    """
+    planned = list(plan.planned_tracks)
+    by_work: dict[str, list[PlannedTrack]] = {}
+    for track in planned:
+        by_work.setdefault(track.work_id, []).append(track)
+
+    ordered: list[PlannedTrack] = []
+    seen_works: set[str] = set()
+    work_ids = [w.work_id for w in plan.works if w.work_id in by_work]
+    for work_id in by_work:
+        if work_id not in work_ids:
+            work_ids.append(work_id)
+
+    for work_id in work_ids:
+        if work_id in seen_works:
+            continue
+        seen_works.add(work_id)
+        group = by_work[work_id]
+        independent_process = [t for t in group if t.task.action == "process" and not t.dependencies]
+        others = [t for t in group if not (t.task.action == "process" and not t.dependencies)]
+        if len(independent_process) >= 3:
+            shortest = min(independent_process, key=lambda t: (_estimated_duration_seconds(t), t.ordinal))
+            rest = sorted(
+                (t for t in independent_process if t.track_id != shortest.track_id),
+                key=lambda t: (-_estimated_duration_seconds(t), t.ordinal),
+            )
+            ordered.extend([shortest, *rest])
+        else:
+            ordered.extend(independent_process)
+        ordered.extend(others)
+    return ordered
+
+
+class _OrderedAsrGate:
+    """Strict FIFO/order-preserving ASR permit gate so CPU prefetch hits 100% deterministically."""
+
+    def __init__(self, ordered_track_ids: list[str], permits: int) -> None:
+        self._remaining = list(ordered_track_ids)
+        self._permits = max(1, int(permits))
+        self._active = 0
+        self._cond = threading.Condition()
+
+    def acquire(self, track_id: str, cancel_token: CancellationToken) -> None:
+        with self._cond:
+            while True:
+                try:
+                    cancel_token.checkpoint()
+                except BaseException:
+                    if track_id in self._remaining:
+                        self._remaining.remove(track_id)
+                        self._cond.notify_all()
+                    raise
+                free = self._permits - self._active
+                if free > 0:
+                    if track_id not in self._remaining:
+                        self._active += 1
+                        return
+                    if self._remaining.index(track_id) < free:
+                        self._remaining.remove(track_id)
+                        self._active += 1
+                        self._cond.notify_all()
+                        return
+                self._cond.wait(timeout=0.05)
+
+    def release(self) -> None:
+        with self._cond:
+            self._active -= 1
+            self._cond.notify_all()
+
+    def bypass(self, track_id: str) -> None:
+        with self._cond:
+            if track_id in self._remaining:
+                self._remaining.remove(track_id)
+                self._cond.notify_all()
 
 
 @dataclass(frozen=True)
@@ -93,6 +191,11 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
     lock = threading.RLock()
     outcomes: dict[str, TrackOutcome] = {}
     planned = {track.task.audio_path: track for track in plan.planned_tracks}
+    ordered_tracks = ordered_execution_tracks(plan)
+    asr_gate = _OrderedAsrGate(
+        [t.track_id for t in ordered_tracks if t.task.action == "process" and not t.task.transcribe_srt_path.exists()],
+        permits=settings["transcribe_parallel"],
+    )
     work_prompts: dict[str, str | None] = {}
     if settings.get("initial_prompt") is not None:
         tracks_by_work: dict[str, list[str]] = {}
@@ -118,6 +221,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                 transcriber, transcribe_semaphore, translator, opencc_converter):
         track = planned[task.audio_path]
         started = False
+        asr_acquired = False
         receipts = []
         timestamp_warnings = []
         normalized_stamp = None
@@ -181,9 +285,9 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                         raise ValueError("validated stage output changed after normalization")
 
         def gated_transcriber(**kwargs):
-            nonlocal normalized_stamp
-            while not transcribe_semaphore.acquire(timeout=0.05):
-                token.checkpoint()
+            nonlocal normalized_stamp, asr_acquired
+            asr_gate.acquire(track.track_id, token)
+            asr_acquired = True
             try:
                 token.checkpoint()
                 stage_changed("asr")
@@ -252,7 +356,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                 emit(PipelineEvent("asr_completed", track.track_id, "asr", "running"))
                 return result
             finally:
-                transcribe_semaphore.release()
+                asr_gate.release()
 
         try:
             if token.cancelled:
@@ -366,12 +470,17 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
             failure = failure_record(code, stage, exception_type=getattr(exc, "exception_type", type(exc).__name__),
                                      details=getattr(exc, "details", None))
             return finish("failed", code, failure=failure)
+        finally:
+            if not asr_acquired:
+                asr_gate.bypass(track.track_id)
 
     for track in plan.planned_tracks:
         emit(PipelineEvent("track_queued", track.track_id, status="queued"))
     planned_ids = {t.track_id for t in plan.planned_tracks}
     if any(dep not in planned_ids for t in plan.planned_tracks for dep in t.dependencies):
         raise ValueError("dependency is outside planned execution")
+    index_by_id = {t.track_id: idx for idx, t in enumerate(plan.planned_tracks)}
+    ready_order = [index_by_id[t.track_id] for t in ordered_tracks]
     results = run_tasks(
         [t.task for t in plan.planned_tracks], project_root=project_root,
         faster_whisper_config=_config(plan, Path(project_root)), translator=translator,
@@ -380,6 +489,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
         task_processor=process,
         task_dependencies={t.task.audio_path: tuple(plan.track_index[dep].task.audio_path for dep in t.dependencies)
                            for t in plan.planned_tracks},
+        ready_order=ready_order,
     )
     by_audio = {r.audio_path: r for r in results}
     return [by_audio[t.task.audio_path] for t in plan.planned_tracks]
