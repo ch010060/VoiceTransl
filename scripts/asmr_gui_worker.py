@@ -87,18 +87,24 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     if __package__ == "scripts":
         from .asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
         from .asmr_transcribe_lib.openai_compatible import probe_server_slots
-        from .asmr_transcribe_lib.translation import SharedTranslationPool, translate_srt_to_simplified
+        from .asmr_transcribe_lib.translation import GpuPhaseGate, SharedTranslationPool, translate_srt_to_simplified
         from .asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from .asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
         from .asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
     else:
         from asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
         from asmr_transcribe_lib.openai_compatible import probe_server_slots
-        from asmr_transcribe_lib.translation import SharedTranslationPool, translate_srt_to_simplified
+        from asmr_transcribe_lib.translation import GpuPhaseGate, SharedTranslationPool, translate_srt_to_simplified
         from asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
         from asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
     settings = plan.settings
+    backend = settings["transcribe_backend"]
+    gpu_gate = (
+        GpuPhaseGate()
+        if plan.mode == "full" and backend == "native" and settings.get("transcribe_parallel", 1) == 1
+        else None
+    )
     def kotoba_local(*, transcription_progress_callback=None, **kwargs):
         from faster_whisper import WhisperModel
         def local_model(*args, **options):
@@ -108,7 +114,7 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     if plan.mode == "full":
         detected = probe_server_slots(settings["translate_api"])
         max_slots = max(1, min(detected or 6, 16))
-        translation_pool = SharedTranslationPool(max_slots=max_slots)
+        translation_pool = SharedTranslationPool(max_slots=max_slots, gpu_gate=gpu_gate)
         def translate(source, target):
             return translate_srt_to_simplified(
                 source, target, base_url=settings["translate_api"],
@@ -117,7 +123,6 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
             )
         translate.close = translation_pool.close
         translator = translate
-    backend = settings["transcribe_backend"]
     if backend == "kotoba":
         transcriber = kotoba_local
     elif backend == "native":
@@ -130,6 +135,7 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
             project_root=project_root or Path(__file__).resolve().parent.parent,
             prefetch_paths=prefetch_paths,
             cancel_token=cancel_token,
+            gpu_gate=gpu_gate,
         )
     else:
         transcriber = strict_xxl_transcriber(plan, native_metadata)
