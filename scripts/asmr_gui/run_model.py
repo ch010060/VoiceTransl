@@ -164,6 +164,38 @@ class RunModel(QObject):
         self.selection_changed.emit()
         return True
 
+    def set_all_works_selected(self, selected: bool) -> bool:
+        self._assert_thread()
+        if self.locked:
+            return False
+        target = {work_id for work_id, work in self.work_index.items() if work.track_ids} if selected else set()
+        if target == self.selected_work_ids:
+            return True
+        changed_ids = tuple(self.selected_work_ids ^ target)
+        self.selected_work_ids = target
+        self._counts = Counter()
+        for work_id in self.selected_work_ids:
+            self._counts.update(self._work_counts[work_id])
+        self.changed.emit({"work_ids": changed_ids})
+        self.selection_changed.emit()
+        return True
+
+    def active_stage_counts(self) -> dict[str, int]:
+        counts = {"asr": 0, "translation": 0, "waiting": 0, "other": 0}
+        for track_id in self.active_track_ids:
+            state = self.tracks.get(track_id)
+            if state is None or state.status != "running":
+                continue
+            if state.stage == "asr":
+                counts["asr"] += 1
+            elif state.stage == "translation":
+                counts["translation"] += 1
+            elif state.stage in {"waiting_asr", "waiting_dependency"}:
+                counts["waiting"] += 1
+            else:
+                counts["other"] += 1
+        return counts
+
     def _now_ms(self):
         return self._worker_ms + int((time.monotonic() - self._clock) * 1000)
 
@@ -349,7 +381,9 @@ class RunModel(QObject):
 
     def summary(self) -> dict:
         counts = {status: self._counts[status] for status in TERMINAL}
-        return {**counts, "total_works": len(self.work_index), "selected_works": len(self.selected_work_ids),
+        selectable = sum(1 for work in self.work_index.values() if work.track_ids)
+        return {**counts, "total_works": len(self.work_index), "selectable_works": selectable,
+                "selected_works": len(self.selected_work_ids),
                 "planned": self._counts["planned"], "resolved": sum(counts[s] for s in RESOLVED),
                 "active_works": len(self.active_work_ids & self.selected_work_ids)}
 

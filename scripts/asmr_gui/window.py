@@ -10,7 +10,7 @@ from PyQt6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
+    QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
     QSizePolicy, QSplitter, QTreeView, QVBoxLayout, QWidget,
 )
@@ -254,8 +254,6 @@ class BatchWindow(QMainWindow):
             ("settings_button", "批次設定", "settings", self._settings),
             ("backend_button", "後端檢查", "backend", controller.check_backends),
             ("output_button", "開啟輸出目錄", "folder", self._open_output),
-            ("journal_button", "完整日誌", "file", self._open_journal),
-            ("preferences_button", "介面偏好", "display", self._preferences),
         ):
             button = QPushButton(text)
             button.setIcon(action_icon(icon, "#ffffff" if attr == "start_button" else "#9fc8fa"))
@@ -267,7 +265,6 @@ class BatchWindow(QMainWindow):
             self.toolbar_buttons.append(button)
         self.start_button.setObjectName("start")
         self.stop_button.setObjectName("stop")
-        self.journal_button.setToolTip("完整診斷日誌（事件紀錄保留於執行目錄）")
         content.addWidget(self.toolbar)
         summary = QWidget()
         summary.setObjectName("summary")
@@ -314,6 +311,18 @@ class BatchWindow(QMainWindow):
         self.selection_label = QLabel()
         self.selection_label.setObjectName("muted")
         filters.addWidget(self.selection_label)
+        for attr, text, tip, callback in (
+            ("select_all_button", "全選", "勾選全部可執行作品", lambda: self._select_all_works(True)),
+            ("deselect_all_button", "全不選", "取消勾選全部作品", lambda: self._select_all_works(False)),
+            ("expand_all_button", "展開", "展開所有可見作品", lambda: self._set_all_expanded(True)),
+            ("collapse_all_button", "收合", "收合所有作品", lambda: self._set_all_expanded(False)),
+        ):
+            btn = QPushButton(text)
+            btn.setToolTip(tip)
+            btn.setStyleSheet("padding:3px 8px;min-height:17px;")
+            btn.clicked.connect(callback)
+            setattr(self, attr, btn)
+            filters.addWidget(btn)
         content.addLayout(filters)
         self.tree = QTreeView()
         self.tree.setObjectName("work_tree")
@@ -369,12 +378,12 @@ class BatchWindow(QMainWindow):
         self.follow_log = QCheckBox("自動捲動")
         self.follow_log.setChecked(True)
         log_row.addWidget(self.follow_log)
-        open_log = QPushButton("開啟完整日誌")
-        open_log.setToolTip("完整診斷日誌（事件紀錄保留於執行目錄）")
-        open_log.setIcon(action_icon("file"))
-        open_log.setStyleSheet("padding:3px 8px;min-height:17px;")
-        open_log.clicked.connect(self._open_journal)
-        log_row.addWidget(open_log)
+        self.journal_button = QPushButton("開啟完整日誌")
+        self.journal_button.setToolTip("完整診斷日誌（事件紀錄保留於執行目錄）")
+        self.journal_button.setIcon(action_icon("file"))
+        self.journal_button.setStyleSheet("padding:3px 8px;min-height:17px;")
+        self.journal_button.clicked.connect(self._open_journal)
+        log_row.addWidget(self.journal_button)
         log_layout.addWidget(log_header)
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -425,19 +434,26 @@ class BatchWindow(QMainWindow):
         return label
 
     def _layout_toolbar(self):
-        required = sum(button.sizeHint().width() for button in self.toolbar_buttons) + 8 * 8
+        required = sum(button.sizeHint().width() for button in self.toolbar_buttons) + 8 * len(self.toolbar_buttons) + 16
         rows = 2 if required > self.toolbar.width() else 1
         if rows == self._toolbar_rows:
             return
         self._toolbar_rows = rows
-        for index in range(10):
+        for index in range(9):
             self.toolbar_layout.setColumnStretch(index, 0)
         for button in self.toolbar_buttons:
             self.toolbar_layout.removeWidget(button)
-        for index, button in enumerate(self.toolbar_buttons):
-            row, column = (0, index) if rows == 1 else ((0, index) if index < 4 else (1, index - 4))
-            self.toolbar_layout.addWidget(button, row, column)
-        self.toolbar_layout.setColumnStretch(9 if rows == 1 else 5, 1)
+        primary_count = 3
+        if rows == 1:
+            for index, button in enumerate(self.toolbar_buttons):
+                column = index if index < primary_count else index + 1
+                self.toolbar_layout.addWidget(button, 0, column)
+            self.toolbar_layout.setColumnStretch(primary_count, 1)
+        else:
+            for index, button in enumerate(self.toolbar_buttons):
+                row, column = (0, index) if index < primary_count else (1, index - primary_count)
+                self.toolbar_layout.addWidget(button, row, column)
+            self.toolbar_layout.setColumnStretch(max(primary_count, len(self.toolbar_buttons) - primary_count), 1)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -578,6 +594,11 @@ class BatchWindow(QMainWindow):
         finally:
             self._restoring_expansion = previous
 
+    def _refresh_expansion_controls(self):
+        has_visible_works = self.proxy.rowCount() > 0
+        self.expand_all_button.setEnabled(has_visible_works)
+        self.collapse_all_button.setEnabled(has_visible_works)
+
     def _search_changed(self, query):
         self._restoring_expansion = True
         try:
@@ -585,6 +606,7 @@ class BatchWindow(QMainWindow):
             self._restore_work_expansion()
         finally:
             self._restoring_expansion = False
+        self._refresh_expansion_controls()
 
     def _filter_changed(self):
         self._restoring_expansion = True
@@ -593,6 +615,7 @@ class BatchWindow(QMainWindow):
             self._restore_work_expansion()
         finally:
             self._restoring_expansion = False
+        self._refresh_expansion_controls()
 
     def _sync(self, *args):
         state = self.controller.state
@@ -604,11 +627,25 @@ class BatchWindow(QMainWindow):
         failed = summary.get("failed", 0)
         settings = self._footer_settings
         mode = "僅轉錄" if self.controller.mode == "transcribe_only" else "完整處理"
-        self.execution_label.setText(
-            f"設定：最多 {settings['parallel']} 工作 / {settings['transcribe_parallel']} ASR | 模式：{mode}")
+        stages = self.controller.run_model.active_stage_counts()
+        active_total = sum(stages.values())
+        if active_total > 0:
+            parts = []
+            if stages["asr"]:
+                parts.append(f"ASR {stages['asr']}")
+            if stages["translation"]:
+                parts.append(f"翻譯 {stages['translation']}")
+            if stages["waiting"]:
+                parts.append(f"等待 {stages['waiting']}")
+            if stages["other"]:
+                parts.append(f"其他 {stages['other']}")
+            self.execution_label.setText(f"執行中：{' · '.join(parts)} | {mode}")
+        else:
+            self.execution_label.setText(
+                f"設定：最多 {settings['parallel']} 工作 / {settings['transcribe_parallel']} ASR | 模式：{mode}")
         self.execution_label.setToolTip(
             f"設定上限：{settings['parallel']} 個工作、{settings['transcribe_parallel']} 個 ASR\n"
-            f"目前執行中：{summary.get('active_works', 0)} 個工作（同步顯示於批次總覽）\n"
+            f"目前執行中：{summary.get('active_works', 0)} 個工作（ASR {stages['asr']}、翻譯 {stages['translation']}、等待 {stages['waiting']}）\n"
             f"模式：{mode}。設定上限不代表實際活躍任務數。")
         self.state_label.setText(_STATES.get(state, state))
         tone = "error" if state in {"ERROR", "CLEANUP_FAILED"} or failed else "info"
@@ -623,6 +660,10 @@ class BatchWindow(QMainWindow):
             f"略過 {summary.get('skipped', 0)}   複製 {summary.get('copied', 0)}   僅轉錄 {summary.get('transcribed', 0)}")
         self.selection_label.setText(f"已選 {selected} / {total}")
         safe = self.controller.safe_to_edit
+        selectable = summary.get("selectable_works", total)
+        self.select_all_button.setEnabled(safe and selectable > 0 and selected < selectable)
+        self.deselect_all_button.setEnabled(safe and selected > 0)
+        self._refresh_expansion_controls()
         for widget in (self.scan_button, self.clear_button, self.settings_button,
                        self.backend_button, self.browse_button, self.root_edit):
             widget.setEnabled(safe)
@@ -788,26 +829,24 @@ class BatchWindow(QMainWindow):
         else:
             self._append_log("本次執行日誌尚未建立。")
 
-    def _preferences(self):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("介面偏好")
-        dialog.setMinimumWidth(320)
-        layout = QVBoxLayout(dialog)
-        show_logs = QCheckBox("顯示執行日誌")
-        show_logs.setChecked(self.log_toggle.isChecked())
-        follow = QCheckBox("自動捲動日誌")
-        follow.setChecked(self.follow_log.isChecked())
-        layout.addWidget(show_logs)
-        layout.addWidget(follow)
-        layout.addWidget(QLabel("介面偏好不影響本次執行設定。"))
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.log_toggle.setChecked(show_logs.isChecked())
-            self.follow_log.setChecked(follow.isChecked())
-            self._toggle_logs()
+    def _select_all_works(self, selected: bool):
+        if self.controller.safe_to_edit:
+            self.controller.run_model.set_all_works_selected(selected)
+
+    def _set_all_expanded(self, expanded: bool):
+        previous = self._restoring_expansion
+        self._restoring_expansion = True
+        try:
+            if not expanded:
+                self._expanded_work_ids.clear()
+            for row in range(self.proxy.rowCount()):
+                index = self.proxy.index(row, 0)
+                node = index.data(ROLE_NODE)
+                self.tree.setExpanded(index, expanded)
+                if expanded and node and node["kind"] == "work":
+                    self._expanded_work_ids.add(node["id"])
+        finally:
+            self._restoring_expansion = previous
 
     def _safe_close(self):
         # close_ready means native cleanup was verified. Finalize the controller's
