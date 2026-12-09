@@ -3,12 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 from difflib import SequenceMatcher
 from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import unicodedata
 
 from .models import AudioTask
-from .scan_cache import current_phase
+from .scan_cache import current_phase, path_exists, record_dir_entries
 
 AUDIO_EXTENSIONS = {".mp3", ".flac", ".wav"}
 ALTERNATE_SUBTITLE_EXTENSIONS = (".vtt", ".ass", ".ssa", ".lrc")
@@ -24,29 +25,57 @@ def discover_audio_tasks(root: Path | str) -> list[AudioTask]:
 
     tasks: list[AudioTask] = []
 
+    with os.scandir(root_path) as it:
+        root_entries = list(it)
+    record_dir_entries(root_path, root_entries)
     work_dirs = sorted(
-        [child for child in root_path.iterdir() if child.is_dir()],
+        [Path(entry.path) for entry in root_entries if entry.is_dir(follow_symlinks=True)],
         key=lambda path: path.name.casefold(),
     )
     for work_dir in work_dirs:
         tasks.extend(_discover_work_tasks(root_path, work_dir, work_dir.name))
 
+    root_entry_names = {entry.name.casefold() for entry in root_entries}
     root_audio_files = sorted(
-        [child for child in root_path.iterdir() if child.is_file() and _is_audio(child)],
+        [Path(entry.path) for entry in root_entries if entry.is_file(follow_symlinks=True) and _is_audio(Path(entry.path))],
         key=lambda path: path.name.casefold(),
     )
     for audio_path in root_audio_files:
-        tasks.append(_build_task(root_path, root_path, "_root", audio_path))
+        tasks.append(_build_task(root_path, root_path, "_root", audio_path, dir_names={root_path: root_entry_names}))
 
     return tasks
 
 
 def _discover_work_tasks(root_path: Path, work_dir: Path, work_name: str) -> list[AudioTask]:
+    dir_names: dict[Path, set[str]] = {}
+    audio_list: list[Path] = []
+    stack = [work_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        record_dir_entries(current, entries)
+        dir_names[current] = {entry.name.casefold() for entry in entries}
+        subdirs = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    subdirs.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=True):
+                    p = Path(entry.path)
+                    if _is_audio(p):
+                        audio_list.append(p)
+            except OSError:
+                continue
+        stack.extend(reversed(subdirs))
     audio_files = sorted(
-        [path for path in work_dir.rglob("*") if path.is_file() and _is_audio(path)],
+        audio_list,
         key=lambda path: path.relative_to(work_dir).as_posix().casefold(),
     )
-    tasks = [_build_task(root_path, work_dir, work_name, audio_path) for audio_path in audio_files]
+    tasks = [_build_task(root_path, work_dir, work_name, audio_path, dir_names=dir_names) for audio_path in audio_files]
     return _dedupe_same_stem_audio(tasks, work_dir)
 
 
@@ -61,7 +90,7 @@ def _dedupe_same_stem_audio(tasks: list[AudioTask], work_dir: Path) -> list[Audi
         existing_subtitle = _best_existing_subtitle_source(duplicate_tasks)
         if existing_subtitle is not None:
             for task in duplicate_tasks:
-                if task.final_srt_path.exists():
+                if path_exists(task.final_srt_path):
                     continue
                 replacements[task.audio_path] = replace(
                     task,
@@ -177,9 +206,9 @@ _DEFAULT_SAME_CONTENT_TASK = _same_content_task
 def _best_existing_subtitle_source(tasks: list[AudioTask]) -> Path | None:
     candidates: list[Path] = []
     for task in tasks:
-        if task.final_srt_path.exists():
+        if path_exists(task.final_srt_path):
             candidates.append(task.final_srt_path)
-        elif task.existing_subtitle_path is not None and task.existing_subtitle_path.exists():
+        elif task.existing_subtitle_path is not None and path_exists(task.existing_subtitle_path):
             candidates.append(task.existing_subtitle_path)
     if not candidates:
         return None
@@ -254,7 +283,14 @@ def _stem_digits(comp: str) -> tuple[str, ...]:
     return tuple(re.findall(r"\d+", comp))
 
 
-def _build_task(root_path: Path, work_dir: Path, work_name: str, audio_path: Path) -> AudioTask:
+def _build_task(
+    root_path: Path,
+    work_dir: Path,
+    work_name: str,
+    audio_path: Path,
+    *,
+    dir_names: dict[Path, set[str]] | None = None,
+) -> AudioTask:
     final_srt_path = audio_path.with_suffix(".srt")
     transcribe_srt_path = audio_path.with_name(f"{audio_path.stem}-transcribe.srt")
     translate_srt_path = audio_path.with_name(f"{audio_path.stem}-translate.srt")
@@ -265,12 +301,18 @@ def _build_task(root_path: Path, work_dir: Path, work_name: str, audio_path: Pat
     reason: str | None = None
     existing_subtitle_path: Path | None = None
 
-    if final_srt_path.exists():
+    present = dir_names.get(audio_path.parent) if dir_names is not None else None
+    final_exists = (
+        (final_srt_path.name.casefold() in present and final_srt_path.exists())
+        if present is not None
+        else path_exists(final_srt_path)
+    )
+    if final_exists:
         status = "skipped"
         action = "skip"
         reason = "existing_srt"
     else:
-        existing_subtitle_path = _find_existing_alternate_subtitle(audio_path)
+        existing_subtitle_path = _find_existing_alternate_subtitle(audio_path, present=present)
         if existing_subtitle_path is not None:
             status = "skipped"
             action = "copy_existing_subtitle"
@@ -297,12 +339,14 @@ def _is_audio(path: Path) -> bool:
     return path.suffix.lower() in AUDIO_EXTENSIONS
 
 
-def _find_existing_alternate_subtitle(audio_path: Path) -> Path | None:
+def _find_existing_alternate_subtitle(audio_path: Path, *, present: set[str] | None = None) -> Path | None:
     for suffix in ALTERNATE_SUBTITLE_EXTENSIONS:
         candidate = audio_path.with_suffix(suffix)
-        if candidate.exists():
-            return candidate
+        if present is None or candidate.name.casefold() in present:
+            if candidate.exists():
+                return candidate
         upper_candidate = audio_path.with_suffix(suffix.upper())
-        if upper_candidate.exists():
-            return upper_candidate
+        if present is None or upper_candidate.name.casefold() in present:
+            if upper_candidate.exists():
+                return upper_candidate
     return None

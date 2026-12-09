@@ -1,7 +1,7 @@
 """Versioned JSON transport for a frozen plan; never rediscover or rematch it."""
 from __future__ import annotations
 
-from dataclasses import asdict, fields
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 from uuid import UUID, uuid5
 
@@ -13,7 +13,7 @@ from .gui_plan import (
 from .gui_results import atomic_json, read_json
 from .models import AudioTask
 from .planner import AUDIO_EXTENSIONS
-from .scan_cache import resolved_path, scan_phase
+from .scan_cache import is_within_resolved, iter_files_scandir, resolved_path, scan_phase
 
 
 class PlanTransportError(ValueError):
@@ -23,6 +23,8 @@ class PlanTransportError(ValueError):
 def _json_value(value):
     if isinstance(value, Path):
         return str(value)
+    if is_dataclass(value) and not isinstance(value, type):
+        return {field.name: _json_value(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, dict):
         return {key: _json_value(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
@@ -47,9 +49,13 @@ def _audio_membership(plan):
         if work.work_id not in plan.selected_work_ids:
             continue
         directory = plan.root / work.relative_path
-        candidates = directory.iterdir() if work.kind == "synthetic_root" else directory.rglob("*")
-        paths.update(path_key(path) for path in candidates
-                     if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS)
+        if work.kind == "synthetic_root":
+            paths.update(path_key(path) for path in directory.iterdir()
+                         if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS)
+        else:
+            for path, _parent in iter_files_scandir(directory):
+                if path.suffix.lower() in AUDIO_EXTENSIONS:
+                    paths.add(path_key(path))
     return sorted(paths)
 
 
@@ -118,17 +124,17 @@ def _validate(plan):
     for ordinal, track in enumerate(plan.tracks):
         task = track.task
         relative = task.audio_path.relative_to(plan.root)
-        if not task.audio_path.is_absolute() or not resolved_path(task.audio_path).is_relative_to(resolved_path(plan.root)) or task.audio_path.suffix.lower() not in AUDIO_EXTENSIONS:
+        if not task.audio_path.is_absolute() or not is_within_resolved(task.audio_path, plan.root) or task.audio_path.suffix.lower() not in AUDIO_EXTENSIONS:
             raise PlanTransportError("audio path escapes frozen root")
         if track.ordinal != ordinal or track.track_id != str(uuid5(UUID(plan.root_id), "track/" + relative.as_posix())) or task.relative_audio_path != relative or task.root_relative_audio_path != relative:
             raise PlanTransportError("invalid Track identity")
         work = work_by_id.get(track.work_id)
-        if work is None or task.work_dir != plan.root / work.relative_path or not resolved_path(task.audio_path).is_relative_to(resolved_path(task.work_dir)):
+        if work is None or task.work_dir != plan.root / work.relative_path or not is_within_resolved(task.audio_path, task.work_dir):
             raise PlanTransportError("Track outside Work")
         expected = (task.audio_path.with_suffix(".srt"),) + tuple(task.audio_path.with_name(task.audio_path.stem + suffix) for suffix in ("-transcribe.srt", "-translate.srt", "-opencc.srt"))
         if expected != (task.final_srt_path, task.transcribe_srt_path, task.translate_srt_path, task.opencc_srt_path):
             raise PlanTransportError("output namespace changed")
-        if any(not resolved_path(path).is_relative_to(resolved_path(plan.root)) for path in expected):
+        if any(not is_within_resolved(path, plan.root) for path in expected):
             raise PlanTransportError("output namespace escapes root")
         group = groups.get(track.track_id)
         if group is None or track.representative_track_id != group.representative_track_id or task.action not in {"process", "skip", "copy_existing_subtitle", "copy_duplicate_audio_subtitle"}:
@@ -137,7 +143,7 @@ def _validate(plan):
             raise PlanTransportError("invalid Track dependency")
         if task.action == "copy_duplicate_audio_subtitle" and track.dependencies != (track.shared_output_owner or group.representative_track_id,):
             raise PlanTransportError("duplicate dependency changed")
-        if task.existing_subtitle_path and not resolved_path(task.existing_subtitle_path).is_relative_to(resolved_path(task.work_dir)):
+        if task.existing_subtitle_path and not is_within_resolved(task.existing_subtitle_path, task.work_dir):
             raise PlanTransportError("subtitle dependency escapes Work")
         if is_existing_subtitle_skip(task):
             source = task.existing_subtitle_path
@@ -174,7 +180,7 @@ def _validate(plan):
     if plan.source_inventory_fingerprint != _hash([(t.track_id, t.source_stamp) for t in selected]):
         raise PlanTransportError("source fingerprint mismatch")
     for path, stamp in plan.inventory:
-        if not resolved_path(path).is_relative_to(resolved_path(plan.root)) or not stamp or stamp[0] != path_key(path):
+        if not is_within_resolved(path, plan.root) or not stamp or stamp[0] != path_key(path):
             raise PlanTransportError("invalid inventory path")
     if _namespace_issues(plan.planned_tracks, plan.duplicate_groups, plan.mode) and not plan.issues:
         raise PlanTransportError("unsafe frozen output namespace")
@@ -186,7 +192,7 @@ def encode_plan(plan: ExecutionPlan) -> dict:
     expected = sorted(path_key(t.task.audio_path) for t in plan.tracks if t.work_id in plan.selected_work_ids)
     if _audio_membership(plan) != expected:
         raise PlanRejected((PlanIssue("PLAN_STALE", (), detail="audio membership changed"),))
-    payload = {"schema_version": "1.0", "plan": _json_value(asdict(plan)), "audio_membership": expected}
+    payload = {"schema_version": "1.0", "plan": _json_value(plan), "audio_membership": expected}
     return {**payload, "transport_hash": _hash(payload)}
 
 

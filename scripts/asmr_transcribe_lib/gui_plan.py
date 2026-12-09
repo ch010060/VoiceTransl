@@ -22,7 +22,10 @@ from .planner import (
     discover_audio_tasks, _choose_representative_audio, _group_same_content_tasks,
 )
 from .srt_utils import parse_srt_file
-from .scan_cache import current_phase, resolved_path, scan_phase
+from .scan_cache import (
+    canonical_key, current_phase, is_known_missing, is_within_resolved,
+    path_exists, phase_dir_names, resolved_path, scan_phase,
+)
 
 APP_NAMESPACE = UUID("5f3ddd82-3f63-4fb0-9ec4-fc9d8d62a501")
 COMMON_SUBTITLE_EXTENSIONS = (".srt", ".vtt", ".ass", ".ssa", ".lrc")
@@ -34,10 +37,12 @@ def _hash(value: object) -> str:
 
 
 def path_key(path: Path) -> str:
-    return os.path.normcase(str(resolved_path(path)))
+    return canonical_key(path)
 
 
 def file_stamp(path: Path) -> tuple:
+    if is_known_missing(path):
+        return (path_key(path), None)
     try:
         stat = path.stat()
     except (FileNotFoundError, NotADirectoryError):
@@ -58,7 +63,9 @@ def _existing_common_subtitle(task: AudioTask) -> Path | None:
     else:
         if parent not in phase.subtitles:
             index = {}
-            for path in parent.iterdir():
+            cached_names = phase_dir_names(parent)
+            iter_paths = (parent / name for name in cached_names) if cached_names is not None else parent.iterdir()
+            for path in iter_paths:
                 if path.suffix.lower() in COMMON_SUBTITLE_EXTENSIONS:
                     index.setdefault(path.stem.casefold(), []).append(path)
             phase.subtitles[parent] = index
@@ -295,7 +302,7 @@ def _namespace_uses(tracks: tuple[PlannedTrack, ...], groups: tuple[DuplicateGro
                 if role != mode_role:
                     continue
                 source = track.task.existing_subtitle_path
-                if path.exists() or (source and path_key(source) == path_key(path)):
+                if path_exists(path) or (source and path_key(source) == path_key(path)):
                     access = "read"
             elif mode == "transcribe_only" and role == "final":
                 # Legacy process_audio_task reads final.exists() in BOTH modes.
@@ -321,7 +328,7 @@ def _namespace_issues(tracks: tuple[PlannedTrack, ...], groups: tuple[DuplicateG
     uses: dict[object, list[OutputUse]] = {}
     for use in _namespace_uses(tracks, groups, mode):
         uses.setdefault(("path", path_key(use.path)), []).append(use)
-        if use.path.exists():
+        if path_exists(use.path):
             stat = use.path.stat()
             uses.setdefault(("inode", stat.st_dev, stat.st_ino), []).append(use)
     issues = []
@@ -477,13 +484,13 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
             source = task.existing_subtitle_path
             if is_existing_subtitle_skip(task):
                 if (not source or not source.is_file()
-                        or not resolved_path(source).is_relative_to(resolved_path(task.work_dir))
-                        or not resolved_path(source).is_relative_to(root)):
+                        or not is_within_resolved(source, task.work_dir)
+                        or not is_within_resolved(source, root)):
                     issues.append(PlanIssue("INVALID_EXISTING_SUBTITLE", (track.track_id,),
                                             (source,) if source else (), "existing subtitle is not a file within the Work"))
             for dependency in track.dependencies:
                 owner = by_id[dependency]
-                if owner.task.action == "skip" and source and not source.exists():
+                if owner.task.action == "skip" and source and not path_exists(source):
                     issues.append(PlanIssue("DEPENDENCY_OUTPUT_UNAVAILABLE", (track.track_id, dependency), (source,), "skipped representative lacks the mode-specific output"))
             if task.action == "copy_existing_subtitle" and source and source.suffix.lower() != ".srt":
                 issues.append(PlanIssue("UNSUPPORTED_SUBTITLE_CONVERSION", (track.track_id,), (source,), "legacy raw alternative conversion is not GUI-safe"))
@@ -492,15 +499,16 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
                     "verified" if _verified(track, task.final_srt_path, "final", settings_hash, proof) else "unverified_legacy")
             elif task.action == "process":
                 for role, path in _output_paths(task):
-                    if path.exists() and not _verified(track, path, role, settings_hash, proof):
+                    exists = path_exists(path)
+                    if exists and not _verified(track, path, role, settings_hash, proof):
                         verification = "unverified_legacy"
                         issues.append(PlanIssue("UNVERIFIED_LEGACY", (track.track_id,), (path,), "no matching completed-stage provenance"))
-                    elif path.exists():
+                    elif exists:
                         verification = "verified"
                     tmp = path.with_name(path.name + ".tmp")
-                    if tmp.exists():
+                    if path_exists(tmp):
                         issues.append(PlanIssue("UNVERIFIED_LEGACY", (track.track_id,), (tmp,), "uncommitted temporary output"))
-            elif source and source.exists():
+            elif source and path_exists(source):
                 owner = by_id[track.dependencies[0]] if track.dependencies else track
                 kind = "transcription" if mode == "transcribe_only" else "final"
                 if skip_existing_subtitles and path_key(source) == path_key(owner.task.final_srt_path):
@@ -510,25 +518,27 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
             if task.action in {"copy_existing_subtitle", "copy_duplicate_audio_subtitle"}:
                 target = task.transcribe_srt_path if mode == "transcribe_only" else task.final_srt_path
                 kind = "transcription" if mode == "transcribe_only" else "final"
-                if (not track.shared_output_owner and not target.exists()
+                target_exists = path_exists(target)
+                if (not track.shared_output_owner and not target_exists
                         and (not source or path_key(source) != path_key(target))):
                     tmp = target.with_name(target.name + ".tmp")
-                    if tmp.exists():
+                    if path_exists(tmp):
                         issues.append(PlanIssue("UNVERIFIED_LEGACY", (track.track_id,), (tmp,), "uncommitted temporary output"))
                 verified_owner = (track.shared_output_owner and
                                   _verified(by_id[track.shared_output_owner], target, kind, settings_hash, proof))
-                if target.exists() and not (_verified(track, target, kind, settings_hash, proof) or verified_owner):
+                if target_exists and not (_verified(track, target, kind, settings_hash, proof) or verified_owner):
                     verification = "unverified_legacy"
                     issues.append(PlanIssue("UNVERIFIED_LEGACY", (track.track_id,), (target,), "copy target lacks matching provenance"))
         verified_tracks.append(replace(track, verification=verification))
     tracks = tuple(verified_tracks)
-    inventory_paths = {t.task.audio_path for t in selected_tracks}
+    audio_stamps = {t.task.audio_path: t.source_stamp for t in selected_tracks}
+    inventory_paths = set(audio_stamps)
     for track in selected_tracks:
         for _, path in _output_paths(track.task):
             inventory_paths.update([path, path.with_name(path.name + ".tmp")])
         if track.task.existing_subtitle_path:
             inventory_paths.add(track.task.existing_subtitle_path)
-    inventory = tuple((p, file_stamp(p)) for p in sorted(inventory_paths, key=str))
+    inventory = tuple((p, audio_stamps[p] if p in audio_stamps else file_stamp(p)) for p in sorted(inventory_paths, key=str))
     inventory_hash = _hash([(t.track_id, t.source_stamp) for t in selected_tracks])
     plan_hash = _hash({"settings": effective, "selected": selected, "excluded": excluded,
                        "tracks": [(t.track_id, t.task.action, t.dependencies, t.verification) for t in tracks],
