@@ -57,15 +57,27 @@ def run_variant(name: str, chunk: int, retry_mismatch: bool, files: list[Path], 
                 stats["mismatch" if _is_count_mismatch(exc) else "other_error"] += 1
             raise
 
-    def retry(texts, *, base_url, model, client, max_retries):
+    def retry(texts, *, base_url, model, client, max_retries, history=None, semaphore=None):
         if retry_mismatch:
-            return _original_retry(texts, base_url=base_url, model=model, client=client, max_retries=max_retries)
+            return _original_retry(
+                texts, base_url=base_url, model=model, client=client,
+                max_retries=max_retries, history=history, semaphore=semaphore,
+            )
         last = None
         for attempt in range(max_retries):
             try:
+                effective_history = history if attempt == 0 else None
+                if semaphore is not None:
+                    with semaphore:
+                        return tr.chat_completion_json_array(
+                            base_url=base_url, model=model, texts=texts, client=client,
+                            frequency_penalty=oc.DEFAULT_FREQUENCY_PENALTY + 0.1 * attempt,
+                            history=effective_history,
+                        )
                 return tr.chat_completion_json_array(
                     base_url=base_url, model=model, texts=texts, client=client,
                     frequency_penalty=oc.DEFAULT_FREQUENCY_PENALTY + 0.1 * attempt,
+                    history=effective_history,
                 )
             except oc.OpenAICompatibleError as exc:
                 last = exc

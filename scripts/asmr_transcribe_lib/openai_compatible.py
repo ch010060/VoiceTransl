@@ -117,7 +117,7 @@ def _bounded_history_messages(
         if not src or not dst:
             continue
         cost = len(src) + len(dst) + 2
-        if kept and used_chars + cost > max_chars:
+        if used_chars + cost > max_chars:
             break
         kept.append((src, dst))
         used_chars += cost

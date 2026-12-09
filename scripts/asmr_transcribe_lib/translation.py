@@ -147,14 +147,18 @@ def _translate_chunk_resilient(
     semaphore: threading.Semaphore | None = None,
 ) -> list[str]:
     try:
+        retry_kwargs = {}
+        if history is not None:
+            retry_kwargs["history"] = history
+        if semaphore is not None:
+            retry_kwargs["semaphore"] = semaphore
         return _translate_chunk_with_retry(
             texts,
             base_url=base_url,
             model=model,
             client=client,
             max_retries=max_retries,
-            history=history,
-            semaphore=semaphore,
+            **retry_kwargs,
         )
     except OpenAICompatibleError:
         if len(texts) <= 1:

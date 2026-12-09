@@ -46,6 +46,29 @@ def test_bounded_history_messages_respects_line_and_char_caps():
     # Must keep the most recent lines
     assert user_lines[-1] == src[-1]
 
+    # Even the first (most recent) history pair must be omitted if it alone exceeds max_chars
+    oversized = _bounded_history_messages((["あ" * 200], ["啊" * 200]), max_lines=4, max_chars=300)
+    assert oversized == []
+
+
+def test_translate_bench_retry_wrapper_accepts_history_and_semaphore(tmp_path, monkeypatch):
+    import scripts.asmr_translate_bench as bench
+
+    srt = tmp_path / "sample-transcribe.srt"
+    _write_srt(srt, ["一行目", "二行目", "三行目", "四行目"])
+    calls = []
+
+    def fake_chat(*, base_url, model, texts, client=None, frequency_penalty=0.1, history=None):
+        calls.append((list(texts), history is not None))
+        return [f"譯:{t}" for t in texts]
+
+    monkeypatch.setattr(bench, "_original_chat", fake_chat)
+    res = bench.run_variant("test", chunk=2, retry_mismatch=False, files=[srt], out_dir=tmp_path / "out", workers=1)
+    assert res["files_ok"] == 1
+    assert res["requests"] == 2
+    assert calls[1][1] is True  # second chunk received history through bench retry wrapper
+    assert bench.tr._translate_chunk_with_retry is bench._original_retry
+
 
 def test_probe_server_slots_parses_props_and_handles_failures():
     def ok_handler(request: httpx.Request) -> httpx.Response:
