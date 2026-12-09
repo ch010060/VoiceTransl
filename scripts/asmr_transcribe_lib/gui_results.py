@@ -18,6 +18,7 @@ from .gui_protocol import (JSONLDecoder, ProtocolError, ReconciliationRequired,
                            TERMINAL, VERSION, check_version, uuid_text, validate_event)
 from .gui_errors import ERROR_REASONS, curate_failure
 from .gui_logging import DiagnosticLog, RunLogFormatter
+from .scan_cache import is_within_resolved
 from .srt_normalization import (normalize_srt_bytes, WARNING_CODE, MAX_BACKWARD_MS_PER_CUE,
                                 MAX_REVERSED_CUES, MAX_REVERSED_PERCENT, FALLBACK_WARNING_CODE)
 
@@ -230,6 +231,7 @@ class RunStore:
         self.controls = {}
         self.reused_tracks = set()
         self.normalizations = {}
+        self._asr_checkpoints: dict[str, dict] = {}
         self.intermediate_cleanup = IntermediateCleanup(plan, ownership_check)
         self._work_cleanup, self._pending_cleanup = {}, {}
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -451,6 +453,27 @@ class RunStore:
         self.state["tracks"][track.track_id].update(receipt_ref=ref, receipt_hash=_digest(receipt))
         return ref, receipt
 
+    def _record_asr_checkpoint(self, track) -> None:
+        if (track.track_id not in self.identities
+                or track.task.action != "process"
+                or track.shared_output_owner
+                or self.state["tracks"][track.track_id].get("status") != "running"):
+            return
+        output = track.task.transcribe_srt_path
+        if not output.is_file() or file_stamp(track.task.audio_path) != track.source_stamp:
+            return
+        proof = asdict(make_provenance(self.plan, track.track_id, output, "transcription"))
+        proof["source_stamp"] = list(proof["source_stamp"])
+        if self._asr_checkpoints.get(track.track_id) == proof:
+            return
+        self._asr_checkpoints[track.track_id] = proof
+        atomic_json(safe_ref(self.run_dir, "asr_checkpoints.json"), {
+            "schema_version": VERSION,
+            "run_id": self.run_id,
+            "plan_hash": self.plan.plan_hash,
+            "checkpoints": self._asr_checkpoints,
+        })
+
     def observer(self, event) -> None:
         with self.lock:
             track = self.plan.track_index.get(event.track_id)
@@ -460,8 +483,15 @@ class RunStore:
             if name == "asr_reused":
                 self.reused_tracks.add(track.track_id)
                 return
-            if name == "asr_completed" or (name == "stage_changed" and stage == "skip"):
+            if name == "asr_completed":
+                self._record_asr_checkpoint(track)
                 return
+            if name == "stage_changed" and stage == "skip":
+                return
+            if name == "stage_changed" and stage == "translation":
+                # Refresh checkpoint after transcript_correction + validate so
+                # post-correction bytes match when resuming an interrupted full run.
+                self._record_asr_checkpoint(track)
             payload = {}
             if name == "track_queued":
                 payload = {"action": track.task.action, "reason": _reason_code(track.task.reason),
@@ -850,7 +880,64 @@ def reconcile_run(run_dir, run_id, plan_hash, exit_code=None, *, verify_journal=
             "exit_code": exit_code if exit_code is not None else (result or {}).get("exit_code")}
 
 
+def _verified_asr_checkpoints(run_dir: Path, run_id: str, plan_hash: str,
+                              reconciled: dict) -> list[Provenance]:
+    cp_path = safe_ref(run_dir, "asr_checkpoints.json")
+    if not cp_path.is_file():
+        return []
+    cp_doc = read_json(cp_path)
+    _validate_identity(cp_doc, run_id, plan_hash)
+    checkpoints = cp_doc.get("checkpoints")
+    if not isinstance(checkpoints, dict):
+        raise ProtocolError("invalid ASR checkpoints record")
+    manifest = read_json(safe_ref(run_dir, "plan_identity.json"))
+    _validate_identity(manifest, run_id, plan_hash)
+    terminal_completed = {
+        tid for tid, stored in reconciled["tracks"].items()
+        if stored.get("status") in {"success", "copied", "transcribed", "skipped"}
+    }
+    proofs: list[Provenance] = []
+    for track_id, cp in checkpoints.items():
+        if track_id in terminal_completed or not isinstance(cp, dict):
+            continue
+        expected = manifest["tracks"].get(track_id)
+        if not expected or expected.get("shared_output_owner") or expected.get("output_type") == "existing_subtitle":
+            continue
+        if (cp.get("track_id") != track_id
+                or cp.get("output_type") != "transcription"
+                or cp.get("source_stamp") != expected["source_stamp"]
+                or cp.get("settings_hash") != expected["settings_hash"]
+                or not isinstance(cp.get("output_key"), str)
+                or not isinstance(cp.get("output_hash"), str)):
+            continue
+        audio = Path(expected["source_stamp"][0])
+        expected_transcribe = audio.with_name(f"{audio.stem}-transcribe.srt")
+        output = Path(cp["output_key"])
+        try:
+            if path_key(output) != path_key(expected_transcribe):
+                continue
+            if list(file_stamp(audio)) != expected["source_stamp"]:
+                continue
+            if not output.is_file():
+                continue
+            validate_srt(output)
+            if hashlib.sha256(output.read_bytes()).hexdigest() != cp["output_hash"]:
+                continue
+        except (OSError, ValueError):
+            continue
+        proofs.append(Provenance(
+            track_id=track_id,
+            source_stamp=tuple(cp["source_stamp"]),
+            settings_hash=cp["settings_hash"],
+            output_key=cp["output_key"],
+            output_hash=cp["output_hash"],
+            output_type="transcription",
+        ))
+    return proofs
+
+
 def resume_provenance(run_dir, run_id, plan_hash) -> tuple[Provenance, ...]:
+    run_dir = Path(run_dir).resolve()
     reconciled = reconcile_run(run_dir, run_id, plan_hash)
     proofs = []
     for stored in reconciled["tracks"].values():
@@ -859,4 +946,60 @@ def resume_provenance(run_dir, run_id, plan_hash) -> tuple[Provenance, ...]:
         if proof:
             proof["source_stamp"] = tuple(proof["source_stamp"])
             proofs.append(Provenance(**proof))
-    return tuple(proofs)
+    proofs.extend(_verified_asr_checkpoints(run_dir, run_id, plan_hash, reconciled))
+    return tuple(dict.fromkeys(proofs))
+
+
+def discover_interrupted_provenance(state_root, root, *, max_runs: int = 32) -> tuple[Provenance, ...]:
+    """Discover verified receipts and ASR checkpoints from prior interrupted runs.
+
+    Only inspects non-completed runs strictly inside ``state_root / "runs"`` so
+    read-only historical display of completed runs never gains resume trust.
+    """
+    run_root = (Path(state_root) / "runs").resolve()
+    if not run_root.is_dir():
+        return ()
+    expected_root = Path(root).resolve()
+    try:
+        candidates = sorted(
+            (p for p in run_root.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )[:max_runs]
+    except OSError:
+        return ()
+    proofs: list[Provenance] = []
+    for candidate in candidates:
+        try:
+            directory = candidate.resolve()
+            if directory.parent != run_root:
+                continue
+            result_path = directory / "result.json"
+            if result_path.is_file():
+                result_doc = read_json(result_path)
+                if result_doc.get("complete") is True and result_doc.get("outcome") == "completed":
+                    continue
+                if result_doc.get("outcome") in {"preflight_failed", "plan_rejected"}:
+                    continue
+            manifest_path = directory / "plan_identity.json"
+            state_path = directory / "state.json"
+            plan_path = directory / "plan.json"
+            if not (manifest_path.is_file() and state_path.is_file() and plan_path.is_file()):
+                continue
+            plan_doc = read_json(plan_path)
+            raw_plan = plan_doc.get("plan") if isinstance(plan_doc, dict) else None
+            raw_root = raw_plan.get("root") if isinstance(raw_plan, dict) else None
+            if not isinstance(raw_root, str) or Path(raw_root).resolve() != expected_root:
+                continue
+            manifest = read_json(manifest_path)
+            run_id = manifest.get("run_id")
+            plan_hash = manifest.get("plan_hash")
+            if not isinstance(run_id, str) or not isinstance(plan_hash, str) or raw_plan.get("plan_hash") != plan_hash:
+                continue
+            for proof in resume_provenance(directory, run_id, plan_hash):
+                if (is_within_resolved(Path(proof.source_stamp[0]), expected_root)
+                        and is_within_resolved(Path(proof.output_key), expected_root)):
+                    proofs.append(proof)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return tuple(dict.fromkeys(proofs))

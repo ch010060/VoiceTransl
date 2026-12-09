@@ -20,7 +20,7 @@ from scripts.asmr_transcribe_lib.gui_plan import PlanRejected, build_execution_p
 from scripts.asmr_transcribe_lib.gui_plan_io import decode_plan, encode_plan, load_plan, save_plan
 from scripts.asmr_transcribe_lib.gui_protocol import JSONLDecoder, ProtocolError
 from scripts.asmr_transcribe_lib.gui_results import (
-    atomic_json, read_json, reconcile_run, resume_provenance, safe_ref,
+    atomic_json, discover_interrupted_provenance, read_json, reconcile_run, resume_provenance, safe_ref,
 )
 from .run_model import RunModel
 from .diagnostics import DiagnosticLog, plan_rejection_diagnostic
@@ -404,7 +404,8 @@ class Controller(QObject):
                 # Invalid/changed prior artifacts confer no trust. Planning
                 # retains its explicit UNVERIFIED_LEGACY block for those files.
                 continue
-        return tuple(proofs)
+        proofs.extend(discover_interrupted_provenance(self.state_root, intent.root))
+        return tuple(dict.fromkeys(proofs))
 
     def _freeze(self, intent):
         if intent.catalog is None:
