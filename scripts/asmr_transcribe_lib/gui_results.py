@@ -473,8 +473,9 @@ class RunStore:
                 ratio, current, total = event.progress or (None, None, None)
                 if any(not isinstance(v, (float, int)) or not math.isfinite(v) for v in (ratio, current, total)) or total <= 0:
                     raise ProtocolError("invalid native ASR progress")
+                source = "native_ct2_segment" if self.plan.settings.get("transcribe_backend") == "native" else "xxl_segment_start"
                 payload = {"reported_ratio": max(0, min(1, ratio)), "current_audio_s": current,
-                           "total_audio_s": total, "source": "xxl_segment_start"}
+                           "total_audio_s": total, "source": source}
             elif name in {"track_finished", "track_failed", "track_cancelled", "track_not_started"}:
                 if status not in TERMINAL:
                     raise ProtocolError("invalid terminal outcome")

@@ -13,6 +13,7 @@ def default_settings(root=".") -> dict:
     from scripts.asmr_transcribe_lib.cli import build_parser
     values = vars(build_parser().parse_args(["--path", str(root)]))
     return {**{key: value for key, value in values.items() if key not in _EXCLUDED},
+            "transcribe_backend": "native",
             "keep_intermediate_files": False}
 
 
@@ -43,9 +44,10 @@ class SettingsDialog(QDialog):
         self.limit_spin.setSpecialValueText("不限制")
         self.limit_spin.setToolTip("仍須通過代表音軌的依賴完整性驗證；不會自動增加上限。")
         resources.addRow("本次 Track 上限", self.limit_spin)
-        self._check(resources, "fast_transcribe", "啟用 XXL 快速轉錄預設（sentence／20 秒 chunk）")
+        self._check(resources, "fast_transcribe", "啟用快速轉錄預設（batched／sentence／20 秒 chunk）")
         asr = self._tab(tabs, "ASR")
         backend = QComboBox()
+        backend.addItem("Native（CT2 常駐加速，推薦）", "native")
         backend.addItem("XXL（本機執行檔）", "xxl")
         backend.addItem("Kotoba（實驗性，僅本機模型）", "kotoba")
         self.fields["transcribe_backend"] = backend

@@ -136,7 +136,7 @@ def validate_event(event: object, run_id: str) -> dict:
             raise ProtocolError("invalid control acknowledgment")
     if name == "asr_progress":
         values = [payload.get(k) for k in ("reported_ratio", "current_audio_s", "total_audio_s")]
-        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) for v in values) or values[2] <= 0 or not 0 <= values[0] <= 1 or payload.get("source") != "xxl_segment_start":
+        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) for v in values) or values[2] <= 0 or not 0 <= values[0] <= 1 or payload.get("source") not in {"xxl_segment_start", "native_ct2_segment"}:
             raise ProtocolError("invalid ASR progress")
     return event
 

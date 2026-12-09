@@ -82,18 +82,20 @@ def protocol_streams():
         diagnostic.close()
 
 
-def _adapters(plan, native_metadata):
+def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
     # Imports are local so scan/preflight never instantiate backend models.
     if __package__ == "scripts":
         from .asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
         from .asmr_transcribe_lib.translation import translate_srt_to_simplified
         from .asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from .asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
+        from .asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
     else:
         from asmr_transcribe_lib.kotoba_faster_whisper import run_kotoba_faster_whisper_transcription
         from asmr_transcribe_lib.translation import translate_srt_to_simplified
         from asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
+        from asmr_transcribe_lib.native_faster_whisper import PersistentNativeTranscriber
     settings = plan.settings
     def kotoba_local(*, transcription_progress_callback=None, **kwargs):
         from faster_whisper import WhisperModel
@@ -103,7 +105,23 @@ def _adapters(plan, native_metadata):
     def translate(source, target):
         return translate_srt_to_simplified(source, target, base_url=settings["translate_api"],
             model=settings["translate_model"], max_blocks=settings["translate_chunk_size"])
-    return {"transcriber": kotoba_local if settings["transcribe_backend"] == "kotoba" else strict_xxl_transcriber(plan, native_metadata),
+    backend = settings["transcribe_backend"]
+    if backend == "kotoba":
+        transcriber = kotoba_local
+    elif backend == "native":
+        prefetch_paths = [
+            track.task.audio_path
+            for track in plan.planned_tracks
+            if track.task.action == "process" and not track.task.transcribe_srt_path.exists()
+        ]
+        transcriber = PersistentNativeTranscriber(
+            project_root=project_root or Path(__file__).resolve().parent.parent,
+            prefetch_paths=prefetch_paths,
+            cancel_token=cancel_token,
+        )
+    else:
+        transcriber = strict_xxl_transcriber(plan, native_metadata)
+    return {"transcriber": transcriber,
             "translator": translate if plan.mode == "full" else None,
             "opencc_converter": convert_srt_file_opencc}
 
@@ -192,12 +210,19 @@ def _run(plan, args, run_dir, stream, adapters, failure_context):
     threads = [threading.Thread(target=controls, daemon=True), threading.Thread(target=heartbeat, daemon=True)]
     for thread in threads:
         thread.start()
+    selected = None
     try:
-        selected = _adapters(plan, native_metadata) if adapters is None else {key: value for key, value in adapters.items() if key != "preflight"}
+        selected = (
+            _adapters(plan, native_metadata, project_root=Path(args.project_root), cancel_token=token)
+            if adapters is None
+            else {key: value for key, value in adapters.items() if key != "preflight"}
+        )
         results = run_plan(plan, project_root=Path(args.project_root), observer=store.observer,
                            cancel_token=token, normalization_store=store.record_normalization,
                            intermediate_store=store.intermediate_cleanup.capture, **selected)
     finally:
+        if selected and hasattr(selected.get("transcriber"), "close"):
+            selected["transcriber"].close()
         done.set()
         for thread in threads:
             thread.join(timeout=1)

@@ -30,19 +30,25 @@ def translate_srt_to_simplified(
     translations: dict[str, str] = {text: text for text in source_texts if not text.strip()}
     unique_texts = [text for text in dict.fromkeys(source_texts) if text not in translations]
 
-    for chunk in _chunks(unique_texts, max_blocks):
-        translations.update(
-            zip(
-                chunk,
-                _translate_chunk_resilient(
+    owns_client = client is None
+    active_client = client or httpx.Client(timeout=120.0)
+    try:
+        for chunk in _chunks(unique_texts, max_blocks):
+            translations.update(
+                zip(
                     chunk,
-                    base_url=base_url,
-                    model=model,
-                    client=client,
-                    max_retries=max_retries,
-                ),
+                    _translate_chunk_resilient(
+                        chunk,
+                        base_url=base_url,
+                        model=model,
+                        client=active_client,
+                        max_retries=max_retries,
+                    ),
+                )
             )
-        )
+    finally:
+        if owns_client:
+            active_client.close()
 
     translated_texts = [translations[text] for text in source_texts]
     replaced = replace_block_text(blocks, translated_texts)
