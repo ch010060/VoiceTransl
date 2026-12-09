@@ -427,6 +427,8 @@ class ManagedOperation(ManagedWorker):
         self.operation = operation
         self.library_root = Path(library_root).resolve()
         self.expected_plan_hash = expected_plan_hash
+        self.validated_plan = None
+        self.validated_transport_hash = None
         if Path(state_root).resolve().is_relative_to(self.library_root):
             raise ValueError("state root must be outside library")
         super().__init__(None, state_root, run_id=run_id,
@@ -457,6 +459,8 @@ class ManagedOperation(ManagedWorker):
                     or any(character not in "0123456789abcdef" for character in plan_hash)
                     or self.expected_plan_hash is not None and plan_hash != self.expected_plan_hash):
                 raise ValueError("helper plan identity mismatch")
+            validated_plan = None
+            validated_digest = None
             if self.operation == "scan":
                 transport_hash = artifact.get("transport_hash")
                 if (not isinstance(transport_hash, str) or len(transport_hash) != 64
@@ -472,6 +476,8 @@ class ManagedOperation(ManagedWorker):
                         or artifact["executable"] != plan.executable):
                     raise ValueError("scan artifact differs from frozen plan")
                 available = artifact["executable"]
+                validated_plan = plan
+                validated_digest = transport_hash
             else:
                 stages = [artifact.get(name) for name in ("asr", "translation", "conversion", "runtime")]
                 if (type(artifact.get("available")) is not bool or artifact.get("inference_proven") is not False
@@ -485,6 +491,9 @@ class ManagedOperation(ManagedWorker):
                     raise ValueError("inconsistent preflight availability")
             if self.process.returncode != (0 if available else 3):
                 raise ValueError("helper exit contradicts availability")
+            if validated_plan is not None:
+                self.validated_plan = validated_plan
+                self.validated_transport_hash = validated_digest
             return dict(result, outcome="operation_completed" if available else "operation_failed",
                         complete=True, available=available, plan_hash=plan_hash,
                         artifact_ref=self.operation + ".json")

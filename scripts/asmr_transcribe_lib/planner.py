@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 import re
 import unicodedata
@@ -109,10 +110,49 @@ def _group_same_content_tasks(tasks: list[AudioTask]) -> list[list[AudioTask]]:
         if left_root != right_root:
             parents[right_root] = left_root
 
-    for left in range(len(tasks)):
-        for right in range(left + 1, len(tasks)):
-            if _same_content_task(tasks[left], keys[left], tasks[right], keys[right]):
-                union(left, right)
+    if _same_content_task is _DEFAULT_SAME_CONTENT_TASK:
+        parent_dirs = [task.audio_path.parent for task in tasks]
+        comp_stems = [_comparison_stem(key) for key in keys]
+        comp_lens = [len(stem) for stem in comp_stems]
+        comp_nums = [_stem_digits(stem) for stem in comp_stems]
+        for left in range(len(tasks)):
+            left_key = keys[left]
+            left_dir = parent_dirs[left]
+            left_comp = comp_stems[left]
+            left_len = comp_lens[left]
+            left_nums = comp_nums[left]
+            for right in range(left + 1, len(tasks)):
+                if find(left) == find(right):
+                    continue
+                if left_key == keys[right]:
+                    union(left, right)
+                    continue
+                if left_dir == parent_dirs[right]:
+                    continue
+                right_comp = comp_stems[right]
+                if left_comp == right_comp:
+                    union(left, right)
+                    continue
+                right_len = comp_lens[right]
+                min_len = left_len if left_len < right_len else right_len
+                if min_len < 8:
+                    continue
+                # Exact necessary length bound for SequenceMatcher.ratio() >= 0.88.
+                if 2 * min_len < 0.88 * (left_len + right_len):
+                    continue
+                right_nums = comp_nums[right]
+                if left_nums and right_nums and left_nums != right_nums:
+                    continue
+                matcher = SequenceMatcher(None, left_comp, right_comp)
+                if matcher.real_quick_ratio() < 0.88 or matcher.quick_ratio() < 0.88:
+                    continue
+                if matcher.ratio() >= 0.88:
+                    union(left, right)
+    else:
+        for left in range(len(tasks)):
+            for right in range(left + 1, len(tasks)):
+                if _same_content_task(tasks[left], keys[left], tasks[right], keys[right]):
+                    union(left, right)
 
     grouped: dict[int, list[int]] = {}
     for index in range(len(tasks)):
@@ -129,6 +169,9 @@ def _same_content_task(left_task: AudioTask, left_key: str, right_task: AudioTas
     if left_task.audio_path.parent == right_task.audio_path.parent:
         return False
     return _same_content_stem(left_key, right_key)
+
+
+_DEFAULT_SAME_CONTENT_TASK = _same_content_task
 
 
 def _best_existing_subtitle_source(tasks: list[AudioTask]) -> Path | None:
@@ -184,21 +227,31 @@ def _same_content_stem(left: str, right: str) -> bool:
     right_comp = _comparison_stem(right)
     if left_comp == right_comp:
         return True
-    if min(len(left_comp), len(right_comp)) < 8:
+    left_len, right_len = len(left_comp), len(right_comp)
+    min_len = left_len if left_len < right_len else right_len
+    if min_len < 8 or 2 * min_len < 0.88 * (left_len + right_len):
         return False
 
-    left_numbers = re.findall(r"\d+", left_comp)
-    right_numbers = re.findall(r"\d+", right_comp)
+    left_numbers = _stem_digits(left_comp)
+    right_numbers = _stem_digits(right_comp)
     if left_numbers and right_numbers and left_numbers != right_numbers:
         return False
 
-    ratio = SequenceMatcher(None, left_comp, right_comp).ratio()
-    return ratio >= 0.88
+    matcher = SequenceMatcher(None, left_comp, right_comp)
+    if matcher.real_quick_ratio() < 0.88 or matcher.quick_ratio() < 0.88:
+        return False
+    return matcher.ratio() >= 0.88
 
 
+@lru_cache(maxsize=8192)
 def _comparison_stem(stem: str) -> str:
     normalized = unicodedata.normalize("NFKC", stem).casefold()
     return re.sub(r"[\s_\-－–—【】\[\]\(\)（）「」『』・,，.。!！?？:：;；'\"“”‘’&＆/\\]+", "", normalized)
+
+
+@lru_cache(maxsize=8192)
+def _stem_digits(comp: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"\d+", comp))
 
 
 def _build_task(root_path: Path, work_dir: Path, work_name: str, audio_path: Path) -> AudioTask:
