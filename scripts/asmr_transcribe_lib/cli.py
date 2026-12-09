@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--path", required=True, help="Root path containing first-level work folders.")
     parser.add_argument("--src_lang", default=DEFAULT_SRC_LANG)
-    parser.add_argument("--transcribe_backend", choices=["xxl", "kotoba"], default="xxl", help="Transcription backend. 'xxl' keeps the project-local Faster-Whisper-XXL binary; 'kotoba' uses Python faster-whisper.")
+    parser.add_argument("--transcribe_backend", choices=["native", "xxl", "kotoba"], default="xxl", help="Transcription backend. 'native' uses persistent in-process CTranslate2 faster-whisper; 'xxl' keeps the project-local Faster-Whisper-XXL binary; 'kotoba' uses Python faster-whisper.")
     parser.add_argument("--transcribe_model", default=None)
     parser.add_argument("--transcribe_compute_type", default="float16")
     parser.add_argument("--kotoba_device", default="cuda", help="Device for the experimental Kotoba Python adapter; default uses CUDA.")
@@ -458,6 +458,8 @@ def _effective_transcribe_model(backend: str, model: str | None) -> str:
 def _transcription_mode_label(backend: str) -> str:
     if backend == "kotoba":
         return "kotoba python faster-whisper"
+    if backend == "native":
+        return "native python faster-whisper (CT2)"
     return "local faster-whisper"
 
 

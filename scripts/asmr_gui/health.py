@@ -17,6 +17,7 @@ from scripts.asmr_transcribe_lib.local_faster_whisper import (
     GUI_MODEL_PREFIX, find_faster_whisper_exe, find_faster_whisper_model_dir,
     resolve_faster_whisper_model_arg,
 )
+from scripts.asmr_transcribe_lib.native_faster_whisper import resolve_local_ct2_model_dir
 from .settings import default_settings
 
 _ASR_KEYS = ("transcribe_backend", "transcribe_model", "kotoba_device", "transcribe_compute_type")
@@ -29,7 +30,12 @@ def probe_asr(settings, project_root):
     device = settings["kotoba_device"] if backend == "kotoba" else "cuda"
     result = dict(required=True, available=False, backend=backend, device=device,
                   inference_proven=False, driver_checked=False, error_code=None)
-    if backend == "xxl":
+    if backend == "native":
+        if resolve_local_ct2_model_dir(project_root, model) is None:
+            result["error_code"] = "ASR_LOCAL_MODEL_MISSING"
+        elif any(importlib.util.find_spec(name) is None for name in ("faster_whisper", "ctranslate2")):
+            result["error_code"] = "ASR_DEPENDENCY_MISSING"
+    elif backend == "xxl":
         executable = find_faster_whisper_exe(project_root)
         directory = find_faster_whisper_model_dir(project_root)
         local = (directory or Path(project_root) / "whisper-faster") / (GUI_MODEL_PREFIX + resolve_faster_whisper_model_arg(model))

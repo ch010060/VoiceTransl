@@ -377,7 +377,7 @@ def test_preflight_missing_pipeline_dependency_is_structured(tmp_path, monkeypat
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows integration")
 def test_real_owned_native_exit7_with_valid_srt_is_failed(tmp_path):
-    plan = plan_fixture(tmp_path, mode="transcribe_only")
+    plan = plan_fixture(tmp_path, mode="transcribe_only", transcribe_backend="xxl")
     worker = start_worker(plan, tmp_path, "native_exit7")
     try:
         result = worker.wait(timeout=20)
