@@ -28,7 +28,7 @@ QLabel#appTitle { font-weight:600; font-size:14px; }
 QLabel#muted { color:$muted; }
 QWidget#summary { background:#1b2d3d; border:1px solid $border; border-radius:7px; }
 QLabel#summaryState { font-size:14px; font-weight:700; color:$info; }
-QLabel#summaryNumbers { font-weight:600; }
+QLabel#summaryNumbers { font-weight:600; color:#c8d8e8; font-size:12px; }
 QLineEdit,QSpinBox,QComboBox,QPlainTextEdit { background:#0d1823; color:$text;
  border:1px solid $border; border-radius:6px; padding:6px;
  selection-background-color:$selected; selection-color:white; }

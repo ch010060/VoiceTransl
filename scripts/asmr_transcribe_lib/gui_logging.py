@@ -95,7 +95,7 @@ class RunLogFormatter:
         if event.get("run_id") != self.run_id:
             return []
         name = event["event"]
-        if name in {"heartbeat", "asr_progress", "track_queued", "worker_ready", "work_discovered"}:
+        if name in {"heartbeat", "asr_progress", "translation_progress", "track_queued", "worker_ready", "work_discovered"}:
             return []
         try:
             clock = datetime.fromisoformat(event["emitted_at"].replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")

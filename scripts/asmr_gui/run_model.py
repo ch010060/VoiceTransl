@@ -49,6 +49,7 @@ class TrackState:
     status: str = "ready"
     stage: str | None = None
     ratio: float | None = None
+    progress_counts: tuple[int, int] | None = None
     started_ms: int | None = None
     ended_ms: int | None = None
     elapsed: float | None = None
@@ -91,6 +92,8 @@ class RunModel(QObject):
         self._work_unknown_ends = Counter()
         self._worker_ms = 0
         self._clock = time.monotonic()
+        self._run_started_ms: int | None = None
+        self._run_ended_ms: int | None = None
 
     def _assert_thread(self):
         if QThread.currentThread() != self.thread():
@@ -134,11 +137,14 @@ class RunModel(QObject):
         for work_id in self.selected_work_ids:
             self._counts.update(self._work_counts[work_id])
         self._worker_ms, self._clock = 0, time.monotonic()
+        self._run_started_ms, self._run_ended_ms = None, None
         self.changed.emit({"reset": True})
 
     def begin_run(self, plan, run_id):
         self.load_plan(plan)
         self.run_id = run_id
+        self._run_started_ms = 0
+        self._run_ended_ms = None
         self.locked = True
 
     def set_work_selected(self, work_id, selected) -> bool:
@@ -168,6 +174,13 @@ class RunModel(QObject):
         if state.ended_ms is not None:
             return max(0, state.ended_ms - state.started_ms) / 1000
         return max(0, self._now_ms() - state.started_ms) / 1000
+
+    def batch_elapsed(self) -> float | None:
+        if self._run_started_ms is None:
+            return None
+        if self._run_ended_ms is not None:
+            return max(0, self._run_ended_ms - self._run_started_ms) / 1000
+        return max(0, self._now_ms() - self._run_started_ms) / 1000
 
     def _set_status(self, track_id, status):
         state, work_id = self.tracks[track_id], self.track_index[track_id].work_id
@@ -219,6 +232,12 @@ class RunModel(QObject):
         if track_id is None:
             if elapsed_ms >= self._worker_ms:
                 self._worker_ms, self._clock = elapsed_ms, time.monotonic()
+            name = event.get("event")
+            if name == "run_started":
+                self._run_started_ms = elapsed_ms
+                self._run_ended_ms = None
+            elif name == "run_finished":
+                self._run_ended_ms = elapsed_ms
             return
         if (track_id not in self.tracks or track_id not in self._planned_ids or
                 self.track_index[track_id].work_id not in self.selected_work_ids or
@@ -240,9 +259,14 @@ class RunModel(QObject):
         stage = event.get("stage")
         if stage != state.stage:
             state.ratio = None
+            state.progress_counts = None
         state.stage = stage
         if name == "asr_progress" and stage == "asr":
             state.ratio = payload["reported_ratio"]
+            state.progress_counts = None
+        elif name == "translation_progress" and stage == "translation":
+            state.ratio = payload["reported_ratio"]
+            state.progress_counts = (int(payload["completed_chunks"]), int(payload["total_chunks"]))
         if "reused" in payload:
             state.reused = bool(payload["reused"])
         if payload.get("warnings"):
@@ -253,6 +277,7 @@ class RunModel(QObject):
             state.reason = payload.get("error", {}).get("code", "TRACK_EXECUTION_FAILED")
         if state.status in TERMINAL:
             state.ratio = None
+            state.progress_counts = None
             state.ended_ms = elapsed_ms
             self._set_timing_unknown(track_id, False)
             self._work_end[work_id] = max(self._work_end.get(work_id, elapsed_ms), elapsed_ms)
@@ -279,6 +304,7 @@ class RunModel(QObject):
             # Snapshots do not persist native reports. Never retain an old ratio
             # across recovery and present it as current progress.
             state.ratio = None
+            state.progress_counts = None
             if "warnings" in stored:
                 self._merge_warnings(track_id, stored["warnings"])
             state.reason = stored.get("reason", state.reason)
@@ -312,11 +338,13 @@ class RunModel(QObject):
                 continue
             self._set_status(track_id, "interrupted")
             state = self.tracks[track_id]
-            state.stage, state.ratio = None, None
+            state.stage, state.ratio, state.progress_counts = None, None, None
             state.reason = "UNCONFIRMED_RESULT"
             self._set_timing_unknown(track_id, True)
             state.elapsed = None
             missing.append(track_id)
+        if self._run_started_ms is not None and self._run_ended_ms is None:
+            self._run_ended_ms = max((*self._work_end.values(), self._worker_ms))
         self._notify(missing)
 
     def summary(self) -> dict:
@@ -350,7 +378,8 @@ class RunModel(QObject):
         if not counts["running"] and self._work_unknown_ends[work_id]:
             end = None
         elapsed = None if start is None or end is None else max(0, end - start) / 1000
+        caption = f"{resolved} / {planned} · {resolved / planned:.0%}" if planned else "0 / 0"
         return {"planned": planned, "resolved": resolved, "status": status, "tone": tone,
                 "elapsed": elapsed, "progress": {"mode": "aggregate", "ratio": resolved / planned if planned else None,
-                "caption": f"{resolved} / {planned}"}, "finished": bool(planned and terminal == planned),
+                "caption": caption}, "finished": bool(planned and terminal == planned),
                 "failed": counts["failed"], "active": bool(counts["running"])}
