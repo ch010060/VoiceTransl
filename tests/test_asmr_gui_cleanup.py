@@ -20,7 +20,7 @@ from test_asmr_gui_srt_normalization import RAW
 SRT = b"1\n00:00:00,000 --> 00:00:01,000\nsynthetic subtitle\n\n"
 
 
-def prepare(tmp_path, *, keep=False, mode="full", names=("voice.wav",), existing=False):
+def prepare(tmp_path, *, keep=False, mode="full", names=("voice.wav",), existing=False, transcribe_parallel=1):
     root = tmp_path / "library"
     root.mkdir()
     for name in names:
@@ -31,7 +31,8 @@ def prepare(tmp_path, *, keep=False, mode="full", names=("voice.wav",), existing
             path.with_suffix(".srt").write_bytes(SRT)
             for suffix in ("-transcribe.srt", "-translate.srt", "-opencc.srt"):
                 path.with_name(path.stem + suffix).write_bytes(b"unrelated")
-    plan = build_execution_plan(root, mode=mode, settings={"keep_intermediate_files": keep})
+    plan = build_execution_plan(root, mode=mode, settings={"keep_intermediate_files": keep,
+                                                        "transcribe_parallel": transcribe_parallel})
     assert plan.executable
     store = RunStore(tmp_path / "run", str(uuid4()), plan, io.StringIO(), ownership_check=lambda: None)
     store.start()

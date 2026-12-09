@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -51,6 +52,28 @@ def local_assets(tmp_path, model="large-v3"):
     for name in ("tokenizer.json", "vocabulary.json", "preprocessor_config.json"):
         (directory / name).write_text("{}")
     return assets.parent
+
+
+def test_gui_kotoba_adapter_consumes_progress_callback_without_downloading(tmp_path, monkeypatch):
+    from scripts.asmr_gui_worker import _adapters
+
+    options = []
+
+    class LocalModel:
+        def __init__(self, model, *, device, compute_type, local_files_only):
+            options.append((model, device, compute_type, local_files_only))
+
+        def transcribe(self, audio, *, language, chunk_length, condition_on_previous_text):
+            return [SimpleNamespace(start=0, end=1, text="Synthetic Kotoba transcript")], None
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=LocalModel))
+    plan = plan_fixture(tmp_path, mode="transcribe_only", transcribe_backend="kotoba")
+    adapters = _adapters(plan, {})
+    outcomes = run_plan(plan, project_root=tmp_path, **adapters)
+
+    assert outcomes[0].status == "transcribed", outcomes[0]
+    assert options == [(plan.settings["transcribe_model"], "cuda", "float16", True)]
+    assert "Synthetic Kotoba transcript" in outcomes[0].output_path.read_text(encoding="utf-8")
 
 
 def test_frozen_plan_roundtrip_d02_without_discovery(tmp_path, monkeypatch):

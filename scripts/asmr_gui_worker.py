@@ -95,7 +95,7 @@ def _adapters(plan, native_metadata):
         from asmr_transcribe_lib.opencc_utils import convert_srt_file_opencc
         from asmr_transcribe_lib.gui_native_adapter import strict_xxl_transcriber
     settings = plan.settings
-    def kotoba_local(**kwargs):
+    def kotoba_local(*, transcription_progress_callback=None, **kwargs):
         from faster_whisper import WhisperModel
         def local_model(*args, **options):
             return WhisperModel(*args, local_files_only=True, **options)

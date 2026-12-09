@@ -3,7 +3,6 @@ opencc
 packaging
 prompt_toolkit
 PyYAML
-re_edge_gpt
 Requests
 tenacity
 tiktoken
@@ -17,3 +16,18 @@ PyQt-Fluent-Widgets
 pyinstaller
 openai
 faster-whisper
+librosa
+onnx
+soundfile
+onnxruntime-directml
+openpyxl
+orjson
+beautifulsoup4
+playsound3
+fasttext-predict
+InquirerPy
+alive-progress
+vaporetto
+aiofiles
+httpx-aiohttp
+budoux

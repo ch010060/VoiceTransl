@@ -28,7 +28,8 @@ def test_failed_representative_with_unstarted_copy_does_not_interrupt_success_cl
     from test_asmr_srt_normalization import ts
     names = ("work/WAV/Track01_good.flac", "work/MP3/Track01_good.mp3",
              "work/WAV/Track02_bad.flac", "work/MP3/Track02_bad.mp3")
-    plan, store = prepare(tmp_path, keep=keep, names=names)
+    # The fake bad ASR waits for a good copy; it must not hold the only ASR slot.
+    plan, store = prepare(tmp_path, keep=keep, names=names, transcribe_parallel=2)
     good, bad = [next(t for t in plan.tracks if t.task.audio_path.name == name)
                  for name in ("Track01_good.flac", "Track02_bad.flac")]
     dependent = next(t for t in plan.tracks if t.task.audio_path.name == "Track02_bad.mp3")

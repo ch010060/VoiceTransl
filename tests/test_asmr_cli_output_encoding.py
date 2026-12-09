@@ -176,4 +176,3 @@ def test_execute_cli_does_not_register_periodic_progress_tick_callback(monkeypat
     assert exit_code == 0
     assert "progress_tick_callback" not in captured_kwargs
     assert capsys.readouterr().out.count("#   Status") == 1
-
