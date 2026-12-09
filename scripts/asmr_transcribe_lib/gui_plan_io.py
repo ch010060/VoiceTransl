@@ -86,12 +86,16 @@ def _validate(plan):
         raise PlanTransportError("unsupported frozen subtitle policy")
     if plan.plan_hash != _plan_hash(plan) or plan.plan_id != str(uuid5(UUID(plan.root_id), "plan/" + plan.plan_hash)):
         raise PlanTransportError("frozen plan hash mismatch")
-    work_ids = {work.work_id for work in plan.works}
+    work_by_id = {work.work_id: work for work in plan.works}
+    work_ids = set(work_by_id)
     tracks = plan.track_index
     if len(work_ids) != len(plan.works) or len(tracks) != len(plan.tracks):
         raise PlanTransportError("duplicate frozen identity")
     if len(set(plan.selected_work_ids)) != len(plan.selected_work_ids) or set(plan.selected_work_ids) - work_ids or set(plan.excluded_track_ids) - tracks.keys():
         raise PlanTransportError("invalid selection")
+    tracks_by_work: dict[str, list[str]] = {}
+    for track in plan.tracks:
+        tracks_by_work.setdefault(track.work_id, []).append(track.track_id)
     groups = {}
     for work in plan.works:
         if work.kind not in {"directory", "synthetic_root"}:
@@ -100,7 +104,7 @@ def _validate(plan):
         if relative.is_absolute() or ".." in relative.parts or (work.kind == "directory" and len(relative.parts) != 1) or (work.kind == "synthetic_root" and work.relative_path):
             raise PlanTransportError("invalid Work path")
         identity = "synthetic-root" if work.kind == "synthetic_root" else "work/" + work.relative_path
-        if work.work_id != str(uuid5(UUID(plan.root_id), identity)) or work.track_ids != tuple(t.track_id for t in plan.tracks if t.work_id == work.work_id):
+        if work.work_id != str(uuid5(UUID(plan.root_id), identity)) or work.track_ids != tuple(tracks_by_work.get(work.work_id, ())):
             raise PlanTransportError("invalid Work identity or membership")
     for group in plan.duplicate_groups:
         if not group.members or group.representative_track_id not in group.members or group.work_id not in work_ids:
@@ -118,7 +122,7 @@ def _validate(plan):
             raise PlanTransportError("audio path escapes frozen root")
         if track.ordinal != ordinal or track.track_id != str(uuid5(UUID(plan.root_id), "track/" + relative.as_posix())) or task.relative_audio_path != relative or task.root_relative_audio_path != relative:
             raise PlanTransportError("invalid Track identity")
-        work = next((w for w in plan.works if w.work_id == track.work_id), None)
+        work = work_by_id.get(track.work_id)
         if work is None or task.work_dir != plan.root / work.relative_path or not resolved_path(task.audio_path).is_relative_to(resolved_path(task.work_dir)):
             raise PlanTransportError("Track outside Work")
         expected = (task.audio_path.with_suffix(".srt"),) + tuple(task.audio_path.with_name(task.audio_path.stem + suffix) for suffix in ("-transcribe.srt", "-translate.srt", "-opencc.srt"))

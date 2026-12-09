@@ -17,7 +17,7 @@ from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
 from scripts.asmr_gui_runtime import ManagedOperation, ManagedWorker
 from scripts.asmr_gui_worker import default_state_root
 from scripts.asmr_transcribe_lib.gui_plan import PlanRejected, build_execution_plan, file_stamp
-from scripts.asmr_transcribe_lib.gui_plan_io import encode_plan, load_plan, save_plan
+from scripts.asmr_transcribe_lib.gui_plan_io import decode_plan, encode_plan, load_plan, save_plan
 from scripts.asmr_transcribe_lib.gui_protocol import JSONLDecoder, ProtocolError
 from scripts.asmr_transcribe_lib.gui_results import (
     atomic_json, read_json, reconcile_run, resume_provenance, safe_ref,
@@ -301,7 +301,13 @@ class Controller(QObject):
             if cleanup.get("result", {}).get("complete") is not True:
                 raise ProtocolError("scan operation incomplete")
             info = read_json(managed.run_dir / "scan.json")
-            plan = load_plan(managed.run_dir / "plan.json", info["transport_hash"])
+            validated = getattr(managed, "validated_plan", None)
+            if (validated is not None
+                    and getattr(managed, "validated_transport_hash", None) == info["transport_hash"]
+                    and validated.plan_hash == info.get("plan_hash")):
+                plan = validated
+            else:
+                plan = load_plan(managed.run_dir / "plan.json", info["transport_hash"])
             proofs = self._provenance(intent)
             if proofs:
                 # Readonly worker discovery remains the catalog source. An
@@ -343,24 +349,33 @@ class Controller(QObject):
         except OSError:
             pass
         seen = set()
+        expected_root = Path(intent.root).resolve()
+        current = {t.track_id: tuple(t.source_stamp) for t in current_plan.tracks}
+        if not current:
+            return None
         for candidate in candidates:
             try:
                 directory = candidate.resolve()
                 if directory in seen or directory.parent != run_root:
                     continue
                 seen.add(directory)
-                old_plan = load_plan(directory / "plan.json")
-                if Path(old_plan.root).resolve() != Path(intent.root).resolve():
+                result_doc = read_json(directory / "result.json")
+                historical_id = result_doc.get("run_id")
+                if (result_doc.get("complete") is not True or result_doc.get("outcome") != "completed"
+                        or not isinstance(historical_id, str)):
                     continue
-                current = {t.track_id: tuple(t.source_stamp) for t in current_plan.tracks}
+                plan_doc = read_json(directory / "plan.json")
+                raw_root = plan_doc.get("plan", {}).get("root") if isinstance(plan_doc, dict) else None
+                if not isinstance(raw_root, str) or Path(raw_root).resolve() != expected_root:
+                    continue
+                old_plan = decode_plan(plan_doc)
+                if Path(old_plan.root).resolve() != expected_root:
+                    continue
                 original = {t.track_id: tuple(t.source_stamp) for t in old_plan.tracks}
-                if not current or current != original:
+                if current != original:
                     continue
                 # A changed matching policy is not an equivalent prior catalog.
                 if old_plan.duplicate_groups != current_plan.duplicate_groups:
-                    continue
-                historical_id = read_json(directory / "result.json").get("run_id")
-                if not isinstance(historical_id, str):
                     continue
                 verified = reconcile_run(directory, historical_id, old_plan.plan_hash)
                 if (verified.get("complete") and verified.get("outcome") == "completed"
