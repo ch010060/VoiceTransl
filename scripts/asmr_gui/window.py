@@ -69,11 +69,20 @@ class BatchProgressBar(QWidget):
     def format(self) -> str:
         return self._caption
 
-    def set_progress(self, resolved: int, planned: int, tone: str) -> None:
+    def set_progress(self, resolved: int, planned: int, tone: str, *,
+                     skipped: int = 0, eta: float | None = None, all_skipped: bool = False) -> None:
         if planned > 0:
             pct = int(round((resolved / planned) * 100))
             new_val, new_max = min(resolved, planned), planned
-            new_cap = f"{resolved} / {planned} 軌 · {pct}%"
+            if all_skipped:
+                new_cap = f"全部 {planned} 軌已略過 · 100%" if resolved >= planned else f"全部 {planned} 軌已有字幕 · {pct}%"
+            else:
+                parts = [f"{resolved} / {planned} 軌 · {pct}%"]
+                if skipped > 0:
+                    parts.append(f"略過 {skipped}")
+                if eta is not None:
+                    parts.append(f"剩餘約 {format_elapsed(eta)}")
+                new_cap = " · ".join(parts)
         else:
             new_val, new_max, new_cap = 0, 1, "尚未載入音軌"
         if (new_val, new_max, new_cap, tone) != (self._value, self._maximum, self._caption, self._tone):
@@ -304,7 +313,7 @@ class BatchWindow(QMainWindow):
         filters.addWidget(QLabel("顯示："))
         self.filter_combo = QComboBox()
         self.filter_combo.setMinimumWidth(144)
-        for label, code in (("全部作品", "all"), ("已選作品", "selected"),
+        for label, code in (("全部作品", "all"), ("待處理", "pending"), ("已選作品", "selected"),
                             ("執行中", "active"), ("有失敗", "failed"), ("已結束", "finished")):
             self.filter_combo.addItem(label, code)
         filters.addWidget(self.filter_combo)
@@ -313,6 +322,8 @@ class BatchWindow(QMainWindow):
         filters.addWidget(self.selection_label)
         for attr, text, tip, callback in (
             ("select_all_button", "全選", "勾選全部可執行作品", lambda: self._select_all_works(True)),
+            ("select_pending_button", "僅選待處理", "只勾選仍有未完成音軌的作品", self._select_pending_works),
+            ("select_failed_button", "僅選失敗", "只勾選本次含失敗音軌的作品以利重試", self._select_failed_works),
             ("deselect_all_button", "全不選", "取消勾選全部作品", lambda: self._select_all_works(False)),
             ("expand_all_button", "展開", "展開所有可見作品", lambda: self._set_all_expanded(True)),
             ("collapse_all_button", "收合", "收合所有作品", lambda: self._set_all_expanded(False)),
@@ -323,6 +334,7 @@ class BatchWindow(QMainWindow):
             btn.clicked.connect(callback)
             setattr(self, attr, btn)
             filters.addWidget(btn)
+        self.select_failed_button.setVisible(False)
         content.addLayout(filters)
         self.tree = QTreeView()
         self.tree.setObjectName("work_tree")
@@ -652,16 +664,29 @@ class BatchWindow(QMainWindow):
         if state == "FINISHED" and not failed:
             tone = "warning" if summary.get("cancelled", 0) or summary.get("not_started", 0) else "success"
         self.state_label.setStyleSheet(f"color:{THEME[tone]};font-weight:700;")
-        self.batch_progress.set_progress(resolved, planned, tone)
+        self._last_progress_tone = tone
+        self._refresh_batch_progress(summary, tone)
         self._refresh_batch_elapsed()
-        self.summary_label.setText(
-            f"作品 {total}（已選 {selected}）   執行中 {summary.get('active_works', 0)}   │   "
-            f"成功 {summary.get('success', 0)}   失敗 {failed}   "
-            f"略過 {summary.get('skipped', 0)}   複製 {summary.get('copied', 0)}   僅轉錄 {summary.get('transcribed', 0)}")
+        actionable_planned = summary.get("actionable_planned", 0)
+        planned_skip = summary.get("planned_skip", 0)
+        if self.controller.run_model.run_id is None and planned > 0:
+            self.summary_label.setText(
+                f"作品 {total}（已選 {selected}）   │   "
+                f"待處理 {actionable_planned} 軌   將略過 {planned_skip} 軌   總計 {planned} 軌")
+        else:
+            self.summary_label.setText(
+                f"作品 {total}（已選 {selected}）   執行中 {summary.get('active_works', 0)}   │   "
+                f"成功 {summary.get('success', 0)}   失敗 {failed}   "
+                f"略過 {summary.get('skipped', 0)}   複製 {summary.get('copied', 0)}   僅轉錄 {summary.get('transcribed', 0)}")
         self.selection_label.setText(f"已選 {selected} / {total}")
         safe = self.controller.safe_to_edit
         selectable = summary.get("selectable_works", total)
+        pending_ids = self.controller.run_model._pending_work_ids
+        failed_ids = self.controller.run_model._failed_work_ids
         self.select_all_button.setEnabled(safe and selectable > 0 and selected < selectable)
+        self.select_pending_button.setEnabled(safe and bool(pending_ids) and self.controller.run_model.selected_work_ids != pending_ids)
+        self.select_failed_button.setVisible(bool(failed_ids))
+        self.select_failed_button.setEnabled(safe and bool(failed_ids) and self.controller.run_model.selected_work_ids != failed_ids)
         self.deselect_all_button.setEnabled(safe and selected > 0)
         self._refresh_expansion_controls()
         for widget in (self.scan_button, self.clear_button, self.settings_button,
@@ -675,9 +700,35 @@ class BatchWindow(QMainWindow):
         self.output_button.setToolTip(f"開啟輸出所在根目錄：{self.controller.root}" if self.controller.root else "開啟輸出目錄")
         self.tree.viewport().update()
 
+    def _refresh_batch_progress(self, summary=None, tone=None):
+        summary = summary if summary is not None else self.controller.run_model.summary()
+        tone = tone or getattr(self, "_last_progress_tone", "info")
+        planned = summary.get("planned", 0)
+        resolved = summary.get("resolved", 0)
+        actionable_planned = summary.get("actionable_planned", 0)
+        actionable_resolved = summary.get("actionable_resolved", 0)
+        planned_skip = summary.get("planned_skip", 0)
+        if actionable_planned > 0:
+            self.batch_progress.set_progress(
+                actionable_resolved,
+                actionable_planned,
+                tone,
+                skipped=planned_skip,
+                eta=self.controller.run_model.batch_eta(),
+            )
+        else:
+            self.batch_progress.set_progress(
+                resolved,
+                planned,
+                tone,
+                all_skipped=planned > 0,
+            )
+
     def _refresh_batch_elapsed(self):
         elapsed = self.controller.run_model.batch_elapsed()
         self.batch_elapsed_label.setText("耗時 " + format_elapsed(elapsed))
+        if self.controller.run_model.active_track_ids:
+            self._refresh_batch_progress()
 
     def _backend(self, result):
         result = result or {}
@@ -832,6 +883,14 @@ class BatchWindow(QMainWindow):
     def _select_all_works(self, selected: bool):
         if self.controller.safe_to_edit:
             self.controller.run_model.set_all_works_selected(selected)
+
+    def _select_pending_works(self):
+        if self.controller.safe_to_edit:
+            self.controller.run_model.set_selected_work_ids(self.controller.run_model.pending_work_ids())
+
+    def _select_failed_works(self):
+        if self.controller.safe_to_edit:
+            self.controller.run_model.set_selected_work_ids(self.controller.run_model.failed_work_ids())
 
     def _set_all_expanded(self, expanded: bool):
         previous = self._restoring_expansion

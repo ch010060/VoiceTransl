@@ -218,8 +218,17 @@ class WorkTrackModel(QAbstractItemModel):
             return info["progress"]["caption"]
         if node.kind == "track":
             state = self.run_model.tracks[node.id]
-            return status_label(state) + (" ⚠" if state.warnings else "")
+            if state.status == "ready" and self.run_model.track_index[node.id].task.action == "skip":
+                label = "已有字幕（將略過）"
+            else:
+                label = status_label(state)
+            return label + (" ⚠" if state.warnings else "")
         label = status_label(info["status"])
+        if info["status"] == "ready":
+            if info["planned"] and info["actionable_planned"] == 0:
+                label = "已有字幕（全略過）"
+            elif info["planned_skip"] > 0:
+                label = f"待執行 · {info['actionable_planned']} 軌"
         if info["failed"]:
             label += f" · {info['failed']} 音軌"
         elif info["tone"] == "warning" and info["finished"]:
@@ -258,7 +267,7 @@ class WorkFilterProxyModel(QSortFilterProxyModel):
         self._reset_matches()
 
     def set_status_filter(self, status):
-        if status not in {"all", "selected", "active", "failed", "finished"}:
+        if status not in {"all", "pending", "selected", "active", "failed", "finished"}:
             raise ValueError("unknown Work status filter")
         self._status = status
         self.invalidateFilter()
@@ -270,7 +279,7 @@ class WorkFilterProxyModel(QSortFilterProxyModel):
         if self._status == "selected":
             return work.id in model.selected_work_ids
         summary = model.work_summary(work.id)
-        return bool(summary[{"active": "active", "failed": "failed", "finished": "finished"}[self._status]])
+        return bool(summary[{"pending": "pending", "active": "active", "failed": "failed", "finished": "finished"}[self._status]])
 
     def filterAcceptsRow(self, source_row, source_parent):
         source = self.sourceModel()
