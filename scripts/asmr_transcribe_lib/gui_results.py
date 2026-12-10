@@ -18,6 +18,7 @@ from .gui_protocol import (JSONLDecoder, ProtocolError, ReconciliationRequired,
                            TERMINAL, VERSION, check_version, uuid_text, validate_event)
 from .gui_errors import ERROR_REASONS, curate_failure
 from .gui_logging import DiagnosticLog, RunLogFormatter
+from .planner import AUDIO_EXTENSIONS
 from .scan_cache import is_within_resolved
 from .srt_normalization import (normalize_srt_bytes, WARNING_CODE, MAX_BACKWARD_MS_PER_CUE,
                                 MAX_REVERSED_CUES, MAX_REVERSED_PERCENT, FALLBACK_WARNING_CODE)
@@ -1003,3 +1004,181 @@ def discover_interrupted_provenance(state_root, root, *, max_runs: int = 32) -> 
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return tuple(dict.fromkeys(proofs))
+
+
+def _unsettled_run_ids(state_root: Path) -> set[str]:
+    ownership_root = Path(state_root).resolve() / "ownership"
+    if not ownership_root.is_dir():
+        return set()
+    active: set[str] = set()
+    try:
+        for resource_dir in ownership_root.iterdir():
+            if not resource_dir.is_dir():
+                continue
+            for marker in resource_dir.glob("*.json"):
+                active.add(marker.stem)
+    except OSError:
+        return active
+    return active
+
+
+def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
+                                  selected_work_ids=None, current_plan=None,
+                                  max_runs: int = 32) -> list[Path]:
+    """Remove unverified intermediate/temp residuals owned by prior interrupted runs.
+
+    Only removes stage intermediates and ``.tmp`` files for tracks that actually
+    started and ended as ``running``, ``cancelled``, or ``failed`` in a settled
+    run recorded strictly under ``state_root / "runs"`` for ``root``. Never
+    removes audio files, final ``.srt`` outputs (of this or any other track),
+    files matching ``verified_proofs``, paths read/written by other current
+    tracks, unselected Works, unsettled/live runs, or foreign unreceipted files.
+    """
+    run_root = (Path(state_root) / "runs").resolve()
+    if not run_root.is_dir():
+        return []
+    expected_root = Path(root).resolve()
+    selected = set(selected_work_ids) if selected_work_ids is not None else None
+    protected_keys = {path_key(Path(proof.output_key)) for proof in verified_proofs}
+    usage_owners: dict[str, set[str]] = {}
+    if current_plan is not None:
+        for track in current_plan.tracks:
+            protected_keys.add(path_key(track.task.audio_path))
+            protected_keys.add(path_key(track.task.final_srt_path))
+            if track.task.existing_subtitle_path is not None:
+                dep_regenerates = (
+                    bool(track.dependencies)
+                    and current_plan.track_index[track.dependencies[0]].task.action == "process"
+                )
+                if not dep_regenerates:
+                    protected_keys.add(path_key(track.task.existing_subtitle_path))
+        for use in current_plan.output_ownership:
+            # A dependent reader waiting on a process owner's regenerated stage
+            # output should not block cleaning that owner's unverified residual.
+            owner_track = current_plan.track_index.get(use.owner_id)
+            if use.access == "read" and owner_track is not None and owner_track.task.action == "process":
+                continue
+            usage_owners.setdefault(path_key(use.path), set()).add(use.track_id)
+    unsettled_runs = _unsettled_run_ids(Path(state_root))
+    try:
+        candidates = sorted(
+            (p for p in run_root.iterdir() if p.is_dir()),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )[:max_runs]
+    except OSError:
+        return []
+    settled_tracks: set[str] = set()
+    removed: list[Path] = []
+    seen_removed: set[str] = set()
+    dir_audio_stems: dict[Path, set[str]] = {}
+    for candidate in candidates:
+        try:
+            directory = candidate.resolve()
+            if directory.parent != run_root:
+                continue
+            manifest_path = directory / "plan_identity.json"
+            state_path = directory / "state.json"
+            plan_path = directory / "plan.json"
+            if not (manifest_path.is_file() and state_path.is_file() and plan_path.is_file()):
+                continue
+            plan_doc = read_json(plan_path)
+            raw_plan = plan_doc.get("plan") if isinstance(plan_doc, dict) else None
+            raw_root = raw_plan.get("root") if isinstance(raw_plan, dict) else None
+            if not isinstance(raw_root, str) or Path(raw_root).resolve() != expected_root:
+                continue
+            manifest = read_json(manifest_path)
+            state = read_json(state_path)
+            run_id = manifest.get("run_id")
+            plan_hash = manifest.get("plan_hash")
+            if not isinstance(run_id, str) or not isinstance(plan_hash, str) or raw_plan.get("plan_hash") != plan_hash:
+                continue
+            if run_id in unsettled_runs:
+                continue
+            _validate_identity(manifest, run_id, plan_hash)
+            _validate_identity(state, run_id, plan_hash)
+            tracks_manifest = manifest.get("tracks")
+            tracks_state = state.get("tracks")
+            if not isinstance(tracks_manifest, dict) or not isinstance(tracks_state, dict) or set(tracks_state) != set(tracks_manifest):
+                continue
+            result_path = directory / "result.json"
+            run_completed = False
+            if result_path.is_file():
+                result_doc = read_json(result_path)
+                outcome = result_doc.get("outcome")
+                if outcome in {"preflight_failed", "plan_rejected"}:
+                    continue
+                if result_doc.get("complete") is True and outcome == "completed":
+                    run_completed = True
+            for track_id, identity in tracks_manifest.items():
+                if not isinstance(identity, dict):
+                    continue
+                stored = tracks_state.get(track_id)
+                status = stored.get("status") if isinstance(stored, dict) else None
+                if isinstance(stored, dict) and not stored.get("receipt_ref"):
+                    orphan_path = safe_ref(directory, "receipts/" + track_id + ".json")
+                    if orphan_path.is_file():
+                        orphan = read_json(orphan_path)
+                        if orphan.get("revision") == stored.get("revision", 0) + 1:
+                            status = orphan.get("status")
+                if status in {"success", "copied", "transcribed", "skipped"}:
+                    settled_tracks.add(track_id)
+                    continue
+                if run_completed or track_id in settled_tracks:
+                    continue
+                if status not in {"running", "cancelled", "failed"}:
+                    continue
+                if selected is not None and identity.get("work_id") not in selected:
+                    continue
+                if identity.get("shared_output_owner") or identity.get("output_type") == "existing_subtitle":
+                    continue
+                source_stamp = identity.get("source_stamp")
+                if not isinstance(source_stamp, list) or not source_stamp or not isinstance(source_stamp[0], str):
+                    continue
+                audio = Path(source_stamp[0])
+                if not is_within_resolved(audio, expected_root) or list(file_stamp(audio)) != source_stamp:
+                    continue
+                final_srt = audio.with_suffix(".srt")
+                if final_srt.exists():
+                    settled_tracks.add(track_id)
+                    continue
+                audio_parent = audio.parent.resolve()
+                if audio_parent not in dir_audio_stems:
+                    dir_audio_stems[audio_parent] = {
+                        entry.stem.casefold()
+                        for entry in audio_parent.iterdir()
+                        if entry.is_file() and entry.suffix.lower() in AUDIO_EXTENSIONS
+                    }
+                sibling_audio_stems = dir_audio_stems[audio_parent]
+                residual_paths = (
+                    audio.with_name(f"{audio.stem}-transcribe.srt"),
+                    audio.with_name(f"{audio.stem}-translate.srt"),
+                    audio.with_name(f"{audio.stem}-opencc.srt"),
+                    audio.with_name(f"{audio.stem}-transcribe.srt.tmp"),
+                    audio.with_name(f"{audio.stem}-translate.srt.tmp"),
+                    audio.with_name(f"{audio.stem}-opencc.srt.tmp"),
+                    final_srt.with_name(final_srt.name + ".tmp"),
+                )
+                for path in residual_paths:
+                    if path.is_symlink() or not path.exists() or not path.is_file():
+                        continue
+                    if not is_within_resolved(path, expected_root) or path.parent.resolve() != audio_parent:
+                        continue
+                    # Protect any .srt (or its .tmp) that is another sibling audio file's final subtitle.
+                    stem_name = path.name[:-4] if path.name.lower().endswith(".srt.tmp") else path.name
+                    if stem_name.lower().endswith(".srt"):
+                        target_stem = stem_name[:-4].casefold()
+                        if target_stem != audio.stem.casefold() and target_stem in sibling_audio_stems:
+                            continue
+                    key = path_key(path)
+                    if key in protected_keys or key in seen_removed:
+                        continue
+                    owners = usage_owners.get(key)
+                    if owners and any(other != track_id for other in owners):
+                        continue
+                    path.unlink()
+                    seen_removed.add(key)
+                    removed.append(path)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return removed
