@@ -112,17 +112,22 @@ def test_window_state_persistence_and_drag_drop_directory(app, tmp_path, monkeyp
         win1.splitter.setSizes([520, 210])
         app.processEvents()
         expected_splitter = win1.splitter.sizes()
+        # Collapse logs before closing to verify restored split survives collapsed startup.
+        win1.log_toggle.setChecked(False)
+        win1._toggle_logs()
+        app.processEvents()
     finally:
         win1.close()
         win1.deleteLater()
         app.processEvents()
 
-    # Reopen and verify geometry + column widths + splitter sizes restored
+    # Reopen (logs start collapsed) and verify column widths + saved splitter sizes survive
     ctrl2 = Controller(state_root=tmp_path / "state", project_root=tmp_path)
     win2 = BatchWindow(ctrl2)
     scanned = []
     monkeypatch.setattr(win2, "_set_root_and_scan", lambda p: scanned.append(p) or True)
     try:
+        assert not win2.log_toggle.isChecked()
         assert win2.tree.header().sectionSize(1) == 240
         assert win2.tree.header().sectionSize(2) == 270
         assert win2.tree.header().sectionSize(3) == 135

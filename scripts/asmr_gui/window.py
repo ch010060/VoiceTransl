@@ -440,7 +440,7 @@ class BatchWindow(QMainWindow):
         self._settings_changed()
         self._sync()
         self._restore_window_state()
-        self._toggle_logs()
+        self._toggle_logs(startup=True)
         self._layout_toolbar()
         QApplication.instance().installEventFilter(self)
         QTimer.singleShot(0, self._startup_scan)
@@ -922,9 +922,9 @@ class BatchWindow(QMainWindow):
         else:
             scrollbar.setValue(previous)
 
-    def _toggle_logs(self):
+    def _toggle_logs(self, _checked=False, *, startup=False):
         visible = self.log_toggle.isChecked()
-        if not visible and not self.log_view.isHidden():
+        if not startup and not visible and not self.log_view.isHidden():
             sizes = self.splitter.sizes()
             if sum(sizes):
                 self._expanded_log_sizes = sizes
