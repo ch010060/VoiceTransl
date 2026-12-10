@@ -1046,8 +1046,18 @@ def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
             protected_keys.add(path_key(track.task.audio_path))
             protected_keys.add(path_key(track.task.final_srt_path))
             if track.task.existing_subtitle_path is not None:
-                protected_keys.add(path_key(track.task.existing_subtitle_path))
+                dep_regenerates = (
+                    bool(track.dependencies)
+                    and current_plan.track_index[track.dependencies[0]].task.action == "process"
+                )
+                if not dep_regenerates:
+                    protected_keys.add(path_key(track.task.existing_subtitle_path))
         for use in current_plan.output_ownership:
+            # A dependent reader waiting on a process owner's regenerated stage
+            # output should not block cleaning that owner's unverified residual.
+            owner_track = current_plan.track_index.get(use.owner_id)
+            if use.access == "read" and owner_track is not None and owner_track.task.action == "process":
+                continue
             usage_owners.setdefault(path_key(use.path), set()).add(use.track_id)
     unsettled_runs = _unsettled_run_ids(Path(state_root))
     try:

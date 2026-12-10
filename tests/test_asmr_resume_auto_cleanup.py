@@ -426,3 +426,42 @@ def test_cleanup_protects_other_tracks_final_outputs_and_rejects_namespace_colli
         controller.request_close()
     assert other_final_srt.read_bytes() == original_bytes
 
+
+def test_transcribe_only_duplicate_dependency_allows_cleaning_rep_residual(tmp_path):
+    root = _make_library(tmp_path / "library", tracks=("Work/a/Track.wav", "Work/b/Track.wav"))
+    state_root = tmp_path / "state"
+    plan1 = build_execution_plan(root, mode="transcribe_only", skip_existing_subtitles=True)
+    rep = next(t for t in plan1.tracks if t.task.action == "process")
+    dup = next(t for t in plan1.tracks if t.task.action == "copy_duplicate_audio_subtitle")
+    assert dup.dependencies == (rep.track_id,)
+    assert dup.task.existing_subtitle_path == rep.task.transcribe_srt_path
+
+    # Representative was cancelled mid-ASR leaving an unverified/incomplete -transcribe.srt.
+    run_id = str(uuid4())
+    run_dir = state_root / "runs" / run_id
+    save_plan(plan1, run_dir / "plan.json")
+    store = RunStore(run_dir, run_id, plan1, io.StringIO())
+    store.start()
+    store.observer(PipelineEvent("track_queued", rep.track_id, status="queued"))
+    store.observer(PipelineEvent("track_queued", dup.track_id, status="queued"))
+    store.observer(PipelineEvent("track_started", rep.track_id, status="running"))
+    rep.task.transcribe_srt_path.write_text("corrupt incomplete transcript", encoding="utf-8")
+    store.observer(PipelineEvent("track_cancelled", rep.track_id, "asr", "cancelled", reason="run_cancelled"))
+    store.observer(PipelineEvent("track_not_started", dup.track_id, None, "not_started", reason="run_cancelled"))
+    store._readable.close(wait=True)
+
+    controller = Controller(state_root=state_root)
+    try:
+        controller.root = str(root)
+        controller.mode = "transcribe_only"
+        scanned = build_execution_plan(root, mode="transcribe_only", skip_existing_subtitles=True)
+        assert any(issue.code == "UNVERIFIED_LEGACY" for issue in scanned.issues)
+        controller.run_model.load_plan(scanned)
+        frozen = controller._freeze(controller._new_intent("run"))
+    finally:
+        controller.request_close()
+
+    assert frozen is not None and frozen.executable
+    assert not rep.task.transcribe_srt_path.exists()
+
+
