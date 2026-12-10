@@ -11,6 +11,7 @@ import pytest
 
 from scripts.asmr_gui.controller import Controller
 from scripts.asmr_transcribe_lib.gui_execution import CancellationToken, PipelineEvent, run_plan
+from scripts.asmr_transcribe_lib.gui_ownership import NamespaceLease, OwnershipConflict
 from scripts.asmr_transcribe_lib.gui_plan import PlanRejected, build_execution_plan
 from scripts.asmr_transcribe_lib.gui_plan_io import save_plan
 from scripts.asmr_transcribe_lib.gui_results import (
@@ -335,3 +336,93 @@ def test_direct_restart_still_rejects_external_audio_change_without_mutating(tmp
 
     # Must reject BEFORE deleting anything!
     assert residual.is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows NamespaceLease enforcement")
+def test_cleanup_blocked_when_live_namespace_lease_is_active(tmp_path):
+    root = _make_library(tmp_path / "library", tracks=("Work/Track01.wav",))
+    state_root = tmp_path / "state"
+    plan = build_execution_plan(root, skip_existing_subtitles=True)
+    t1 = plan.tracks[0]
+
+    # Simulate a live worker in another GUI instance: run is in "running" state and holds NamespaceLease.
+    live_run_id = str(uuid4())
+    live_dir = state_root / "runs" / live_run_id
+    save_plan(plan, live_dir / "plan.json")
+    store = RunStore(live_dir, live_run_id, plan, io.StringIO())
+    store.start()
+    store.observer(PipelineEvent("track_queued", t1.track_id, status="queued"))
+    store.observer(PipelineEvent("track_started", t1.track_id, status="running"))
+    store._readable.close(wait=True)
+
+    in_progress = t1.task.translate_srt_path
+    in_progress.write_text(PARTIAL_SRT, encoding="utf-8")
+
+    live_lease = NamespaceLease(state_root, live_run_id, "Local\\VoiceTransl-live-" + live_run_id, plan)
+    live_lease.acquire()
+    try:
+        # Direct helper must skip unsettled runs and leave in-progress outputs untouched.
+        assert cleanup_interrupted_residuals(state_root, root) == []
+        assert in_progress.is_file()
+
+        # Second GUI instance clicking Start must fail with OwnershipConflict before deleting anything.
+        controller = Controller(state_root=state_root)
+        try:
+            controller.root = str(root)
+            scanned = build_execution_plan(root, skip_existing_subtitles=True)
+            controller.run_model.load_plan(scanned)
+            with pytest.raises(OwnershipConflict):
+                controller._freeze(controller._new_intent("run"))
+        finally:
+            controller.request_close()
+        assert in_progress.is_file()
+    finally:
+        live_lease.settle(cleanup_verified=True)
+
+
+def test_cleanup_protects_other_tracks_final_outputs_and_rejects_namespace_collision(tmp_path):
+    root = _make_library(tmp_path / "library", tracks=("Work/A.wav",))
+    state_root = tmp_path / "state"
+    plan1 = build_execution_plan(root, skip_existing_subtitles=True)
+    track_a = plan1.tracks[0]
+
+    # Interrupted run processed A.wav and was cancelled.
+    run_id = str(uuid4())
+    run_dir = state_root / "runs" / run_id
+    save_plan(plan1, run_dir / "plan.json")
+    store = RunStore(run_dir, run_id, plan1, io.StringIO())
+    store.start()
+    store.observer(PipelineEvent("track_queued", track_a.track_id, status="queued"))
+    store.observer(PipelineEvent("track_started", track_a.track_id, status="running"))
+    store.observer(PipelineEvent("track_cancelled", track_a.track_id, "asr", "cancelled", reason="run_cancelled"))
+    store._readable.close(wait=True)
+
+    # Library subsequently gains A-transcribe.wav and its final subtitle A-transcribe.srt.
+    other_audio = root / "Work" / "A-transcribe.wav"
+    other_audio.write_bytes(b"RIFFother_audio_track_payload")
+    other_final_srt = root / "Work" / "A-transcribe.srt"
+    other_final_srt.write_text(SRT, encoding="utf-8")
+    original_bytes = other_final_srt.read_bytes()
+
+    # 1. Direct helper without current_plan still protects sibling audio's final .srt.
+    assert cleanup_interrupted_residuals(state_root, root) == []
+    assert other_final_srt.read_bytes() == original_bytes
+
+    # 2. Direct helper with current_plan also protects it.
+    colliding_plan = build_execution_plan(root, skip_existing_subtitles=True)
+    assert any(issue.code == "OUTPUT_NAMESPACE_COLLISION" for issue in colliding_plan.issues)
+    assert cleanup_interrupted_residuals(state_root, root, current_plan=colliding_plan) == []
+    assert other_final_srt.read_bytes() == original_bytes
+
+    # 3. Controller._freeze rejects OUTPUT_NAMESPACE_COLLISION before running cleanup.
+    controller = Controller(state_root=state_root)
+    try:
+        controller.root = str(root)
+        controller.run_model.load_plan(colliding_plan)
+        with pytest.raises(PlanRejected) as exc_info:
+            controller._freeze(controller._new_intent("run"))
+        assert any(issue.code == "OUTPUT_NAMESPACE_COLLISION" for issue in exc_info.value.issues)
+    finally:
+        controller.request_close()
+    assert other_final_srt.read_bytes() == original_bytes
+

@@ -18,6 +18,7 @@ from .gui_protocol import (JSONLDecoder, ProtocolError, ReconciliationRequired,
                            TERMINAL, VERSION, check_version, uuid_text, validate_event)
 from .gui_errors import ERROR_REASONS, curate_failure
 from .gui_logging import DiagnosticLog, RunLogFormatter
+from .planner import AUDIO_EXTENSIONS
 from .scan_cache import is_within_resolved
 from .srt_normalization import (normalize_srt_bytes, WARNING_CODE, MAX_BACKWARD_MS_PER_CUE,
                                 MAX_REVERSED_CUES, MAX_REVERSED_PERCENT, FALLBACK_WARNING_CODE)
@@ -1005,15 +1006,33 @@ def discover_interrupted_provenance(state_root, root, *, max_runs: int = 32) -> 
     return tuple(dict.fromkeys(proofs))
 
 
+def _unsettled_run_ids(state_root: Path) -> set[str]:
+    ownership_root = Path(state_root).resolve() / "ownership"
+    if not ownership_root.is_dir():
+        return set()
+    active: set[str] = set()
+    try:
+        for resource_dir in ownership_root.iterdir():
+            if not resource_dir.is_dir():
+                continue
+            for marker in resource_dir.glob("*.json"):
+                active.add(marker.stem)
+    except OSError:
+        return active
+    return active
+
+
 def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
-                                  selected_work_ids=None, max_runs: int = 32) -> list[Path]:
+                                  selected_work_ids=None, current_plan=None,
+                                  max_runs: int = 32) -> list[Path]:
     """Remove unverified intermediate/temp residuals owned by prior interrupted runs.
 
     Only removes stage intermediates and ``.tmp`` files for tracks that actually
-    started and ended as ``running``, ``cancelled``, or ``failed`` in a run
-    recorded strictly under ``state_root / "runs"`` for ``root``. Never removes
-    audio files, final ``.srt`` outputs, files matching ``verified_proofs``,
-    unselected Works, or foreign unreceipted files without a prior owned run.
+    started and ended as ``running``, ``cancelled``, or ``failed`` in a settled
+    run recorded strictly under ``state_root / "runs"`` for ``root``. Never
+    removes audio files, final ``.srt`` outputs (of this or any other track),
+    files matching ``verified_proofs``, paths read/written by other current
+    tracks, unselected Works, unsettled/live runs, or foreign unreceipted files.
     """
     run_root = (Path(state_root) / "runs").resolve()
     if not run_root.is_dir():
@@ -1021,6 +1040,16 @@ def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
     expected_root = Path(root).resolve()
     selected = set(selected_work_ids) if selected_work_ids is not None else None
     protected_keys = {path_key(Path(proof.output_key)) for proof in verified_proofs}
+    usage_owners: dict[str, set[str]] = {}
+    if current_plan is not None:
+        for track in current_plan.tracks:
+            protected_keys.add(path_key(track.task.audio_path))
+            protected_keys.add(path_key(track.task.final_srt_path))
+            if track.task.existing_subtitle_path is not None:
+                protected_keys.add(path_key(track.task.existing_subtitle_path))
+        for use in current_plan.output_ownership:
+            usage_owners.setdefault(path_key(use.path), set()).add(use.track_id)
+    unsettled_runs = _unsettled_run_ids(Path(state_root))
     try:
         candidates = sorted(
             (p for p in run_root.iterdir() if p.is_dir()),
@@ -1032,6 +1061,7 @@ def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
     settled_tracks: set[str] = set()
     removed: list[Path] = []
     seen_removed: set[str] = set()
+    dir_audio_stems: dict[Path, set[str]] = {}
     for candidate in candidates:
         try:
             directory = candidate.resolve()
@@ -1052,6 +1082,8 @@ def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
             run_id = manifest.get("run_id")
             plan_hash = manifest.get("plan_hash")
             if not isinstance(run_id, str) or not isinstance(plan_hash, str) or raw_plan.get("plan_hash") != plan_hash:
+                continue
+            if run_id in unsettled_runs:
                 continue
             _validate_identity(manifest, run_id, plan_hash)
             _validate_identity(state, run_id, plan_hash)
@@ -1101,6 +1133,13 @@ def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
                     settled_tracks.add(track_id)
                     continue
                 audio_parent = audio.parent.resolve()
+                if audio_parent not in dir_audio_stems:
+                    dir_audio_stems[audio_parent] = {
+                        entry.stem.casefold()
+                        for entry in audio_parent.iterdir()
+                        if entry.is_file() and entry.suffix.lower() in AUDIO_EXTENSIONS
+                    }
+                sibling_audio_stems = dir_audio_stems[audio_parent]
                 residual_paths = (
                     audio.with_name(f"{audio.stem}-transcribe.srt"),
                     audio.with_name(f"{audio.stem}-translate.srt"),
@@ -1115,8 +1154,17 @@ def cleanup_interrupted_residuals(state_root, root, *, verified_proofs=(),
                         continue
                     if not is_within_resolved(path, expected_root) or path.parent.resolve() != audio_parent:
                         continue
+                    # Protect any .srt (or its .tmp) that is another sibling audio file's final subtitle.
+                    stem_name = path.name[:-4] if path.name.lower().endswith(".srt.tmp") else path.name
+                    if stem_name.lower().endswith(".srt"):
+                        target_stem = stem_name[:-4].casefold()
+                        if target_stem != audio.stem.casefold() and target_stem in sibling_audio_stems:
+                            continue
                     key = path_key(path)
                     if key in protected_keys or key in seen_removed:
+                        continue
+                    owners = usage_owners.get(key)
+                    if owners and any(other != track_id for other in owners):
                         continue
                     path.unlink()
                     seen_removed.add(key)

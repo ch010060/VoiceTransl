@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import queue
 import subprocess
@@ -16,6 +17,7 @@ from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
 
 from scripts.asmr_gui_runtime import ManagedOperation, ManagedWorker
 from scripts.asmr_gui_worker import default_state_root
+from scripts.asmr_transcribe_lib.gui_ownership import NamespaceLease
 from scripts.asmr_transcribe_lib.gui_plan import PlanRejected, build_execution_plan, file_stamp
 from scripts.asmr_transcribe_lib.gui_plan_io import decode_plan, encode_plan, load_plan, save_plan
 from scripts.asmr_transcribe_lib.gui_protocol import JSONLDecoder, ProtocolError
@@ -443,14 +445,34 @@ class Controller(QObject):
         old = [(track.track_id, track.source_stamp) for track in intent.catalog.tracks]
         if old != [(track.track_id, track.source_stamp) for track in plan.tracks] or intent.catalog.duplicate_groups != plan.duplicate_groups:
             raise ValueError("catalog changed; rescan required")
+        if any(issue.code != "UNVERIFIED_LEGACY" for issue in plan.issues):
+            try:
+                plan.assert_ready()
+            except PlanRejected as exc:
+                exc.diagnostic_origin = "plan_construction"
+                raise
         if any(issue.code == "UNVERIFIED_LEGACY" for issue in plan.issues):
             matching_proofs = tuple(p for p in proofs if p.settings_hash == plan.settings_hash)
-            cleaned = cleanup_interrupted_residuals(
-                self.state_root,
-                intent.root,
-                verified_proofs=matching_proofs,
-                selected_work_ids=intent.selected,
-            )
+            lease = None
+            if os.name == "nt":
+                lease = NamespaceLease(
+                    self.state_root,
+                    intent.operation_id,
+                    "Local\\VoiceTransl-cleanup-" + intent.operation_id,
+                    plan,
+                )
+                lease.acquire()
+            try:
+                cleaned = cleanup_interrupted_residuals(
+                    self.state_root,
+                    intent.root,
+                    verified_proofs=matching_proofs,
+                    selected_work_ids=intent.selected,
+                    current_plan=plan,
+                )
+            finally:
+                if lease is not None:
+                    lease.settle(cleanup_verified=True)
             if cleaned:
                 self._post(intent, "run_log", [(f"已自動清理上次中斷殘留暫存檔 · {len(cleaned)} 個", "")])
                 try:
