@@ -60,6 +60,7 @@ class SettingsDialog(QDialog):
             self._text(asr, key, label)
         self._spin(asr, "kotoba_chunk_length", "Kotoba chunk 秒數")
         self._text(asr, "faster_whisper_param", "命令模板（僅供顯示）", readonly=True)
+        backend.currentIndexChanged.connect(self._sync_backend_fields)
         info = QLabel("模型與服務須預先備妥；後端檢查不執行推論。")
         info.setWordWrap(True)
         info.setObjectName("muted")
@@ -78,7 +79,7 @@ class SettingsDialog(QDialog):
         translation.addRow(hint)
         advanced = self._tab(tabs, "進階設定")
         self._check(advanced, "keep_intermediate_files", "保留處理過程中的字幕檔案")
-        description = QLabel("預設成功後清理轉錄、翻譯及 OpenCC 中間字幕；開啟後保留以供除錯。失敗或中斷時不自動刪除。")
+        description = QLabel("預設成功後清理轉錄、翻譯及 OpenCC 中間字幕；開啟後保留以供除錯。中斷殘留的未驗證暫存檔會在下次開始批次時自動清理。")
         description.setWordWrap(True)
         advanced.addRow(description)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -135,6 +136,15 @@ class SettingsDialog(QDialog):
         self.fields["initial_prompt"].setEnabled(self.custom_prompt.isChecked())
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(mode)))
         self.limit_spin.setValue(limit or 0)
+        self._sync_backend_fields()
+
+    def _sync_backend_fields(self):
+        backend = self.fields["transcribe_backend"].currentData()
+        is_kotoba = backend == "kotoba"
+        is_xxl = backend == "xxl"
+        self.fields["kotoba_device"].setEnabled(is_kotoba)
+        self.fields["kotoba_chunk_length"].setEnabled(is_kotoba)
+        self.fields["faster_whisper_param"].setEnabled(is_xxl)
 
     def reset_draft(self):
         self._load(default_settings(), "full", None)

@@ -6,15 +6,17 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-from PyQt6.QtCore import QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer
+from PyQt6.QtCore import QByteArray, QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
     QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QPushButton,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
     QSizePolicy, QSplitter, QTreeView, QVBoxLayout, QWidget,
 )
 
+from scripts.asmr_transcribe_lib.gui_results import read_json, safe_ref
+from scripts.asmr_transcribe_lib.scan_cache import is_within_resolved
 from .delegates import ProgressDelegate
 from .app_icon import application_icon
 from .run_model import format_elapsed
@@ -216,6 +218,7 @@ class BatchWindow(QMainWindow):
         self.setWindowTitle("VoiceTransl ASMR 批次轉錄 v1.0")
         self.setWindowIcon(application_icon())
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.FramelessWindowHint)
+        self.setAcceptDrops(True)
         self.setMinimumSize(980, 600)
         self.resize(1220, 840)
         surface = QWidget()
@@ -348,6 +351,8 @@ class BatchWindow(QMainWindow):
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tree.setIndentation(23)
         self.tree.setMinimumHeight(140)
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._show_tree_context_menu)
         self.tree_model = WorkTrackModel(controller.run_model, self)
         self.proxy = WorkFilterProxyModel(self)
         self.proxy.setSourceModel(self.tree_model)
@@ -434,10 +439,81 @@ class BatchWindow(QMainWindow):
         self.tree_model._timer.timeout.connect(self._refresh_batch_elapsed)
         self._settings_changed()
         self._sync()
-        self._toggle_logs()
+        self._restore_window_state()
+        self._toggle_logs(startup=True)
         self._layout_toolbar()
         QApplication.instance().installEventFilter(self)
         QTimer.singleShot(0, self._startup_scan)
+
+    def _restore_window_state(self):
+        geometry = self.preferences.value("window/geometry")
+        if isinstance(geometry, QByteArray) and not geometry.isEmpty():
+            self.restoreGeometry(geometry)
+        raw_columns = self.preferences.value("window/tree_columns")
+        try:
+            columns = json.loads(raw_columns) if isinstance(raw_columns, str) else raw_columns
+        except (TypeError, ValueError):
+            columns = None
+        if isinstance(columns, (list, tuple)) and len(columns) == 3:
+            header = self.tree.header()
+            for col, raw in zip((1, 2, 3), columns):
+                try:
+                    width = int(raw)
+                except (TypeError, ValueError):
+                    continue
+                if 78 <= width <= 600:
+                    header.resizeSection(col, width)
+        raw_splitter = self.preferences.value("window/splitter_sizes")
+        try:
+            splitter_sizes = json.loads(raw_splitter) if isinstance(raw_splitter, str) else raw_splitter
+        except (TypeError, ValueError):
+            splitter_sizes = None
+        if isinstance(splitter_sizes, (list, tuple)) and len(splitter_sizes) == 2:
+            try:
+                top_h, bot_h = int(splitter_sizes[0]), int(splitter_sizes[1])
+            except (TypeError, ValueError):
+                top_h, bot_h = 0, 0
+            if top_h >= 140 and bot_h >= 65:
+                self._expanded_log_sizes = [top_h, bot_h]
+                if self.log_toggle.isChecked():
+                    self.splitter.setSizes(self._expanded_log_sizes)
+
+    def _save_window_state(self):
+        self.preferences.setValue("window/geometry", self.saveGeometry())
+        header = self.tree.header()
+        self.preferences.setValue("window/tree_columns", json.dumps([header.sectionSize(col) for col in (1, 2, 3)]))
+        sizes = self.splitter.sizes() if self.log_toggle.isChecked() else getattr(self, "_expanded_log_sizes", None)
+        if sizes and len(sizes) == 2 and sizes[0] >= 140 and sizes[1] >= 65:
+            self.preferences.setValue("window/splitter_sizes", json.dumps([int(sizes[0]), int(sizes[1])]))
+
+    @staticmethod
+    def _dropped_directory(event) -> str | None:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if url.isLocalFile():
+                candidate = Path(url.toLocalFile())
+                if candidate.is_dir():
+                    return str(candidate)
+        return None
+
+    def dragEnterEvent(self, event):
+        if self.controller.safe_to_edit and self._dropped_directory(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if not self.controller.safe_to_edit:
+            event.ignore()
+            return
+        folder = self._dropped_directory(event)
+        if folder:
+            event.acceptProposedAction()
+            self._set_root_and_scan(folder)
+        else:
+            event.ignore()
 
     def _separator(self):
         label = QLabel()
@@ -846,9 +922,9 @@ class BatchWindow(QMainWindow):
         else:
             scrollbar.setValue(previous)
 
-    def _toggle_logs(self):
+    def _toggle_logs(self, _checked=False, *, startup=False):
         visible = self.log_toggle.isChecked()
-        if not visible and not self.log_view.isHidden():
+        if not startup and not visible and not self.log_view.isHidden():
             sizes = self.splitter.sizes()
             if sum(sizes):
                 self._expanded_log_sizes = sizes
@@ -907,6 +983,114 @@ class BatchWindow(QMainWindow):
         finally:
             self._restoring_expansion = previous
 
+    def _open_local_path(self, path: Path):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _copy_text(self, text: str):
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(str(text))
+
+    def _track_error_path(self, track_id: str) -> Path | None:
+        run_dir = self.controller.last_run_dir
+        run_id = self.controller.run_model.run_id
+        if run_dir is None or not run_id or Path(run_dir).name != run_id:
+            return None
+        try:
+            candidate = safe_ref(run_dir, f"logs/{track_id}.error.json")
+        except (OSError, ValueError):
+            return None
+        return candidate if candidate.is_file() else None
+
+    def _format_track_failure_summary(self, track, state) -> str:
+        lines = [f"音檔：{track.task.audio_path.name}"]
+        error_path = self._track_error_path(track.track_id)
+        detail = None
+        if error_path is not None:
+            try:
+                loaded = read_json(error_path)
+                if loaded.get("track_id") == track.track_id:
+                    detail = loaded
+            except (OSError, ValueError):
+                detail = None
+        if isinstance(detail, dict):
+            if detail.get("code"):
+                lines.append(f"錯誤代碼：{detail['code']}")
+            if detail.get("stage"):
+                lines.append(f"失敗階段：{detail['stage']}")
+            if detail.get("reason"):
+                lines.append(f"說明：{detail['reason']}")
+        else:
+            lines.append(f"錯誤代碼：{state.reason or 'TRACK_EXECUTION_FAILED'}")
+            if state.stage:
+                lines.append(f"失敗階段：{state.stage}")
+        if state.warnings:
+            lines.append("警告：" + ", ".join(state.warnings))
+        return "\n".join(lines)
+
+    def _show_track_failure_summary(self, track, state):
+        summary = self._format_track_failure_summary(track, state)
+        self._append_log("[失敗摘要] " + summary.replace("\n", " | "))
+        QMessageBox.information(self, "音軌失敗摘要", summary)
+
+    def _build_tree_context_menu(self, index) -> QMenu | None:
+        if not index.isValid():
+            return None
+        plan = self.controller.run_model.plan
+        node = index.data(ROLE_NODE)
+        if plan is None or not isinstance(node, dict):
+            return None
+        menu = QMenu(self.tree)
+        if node["kind"] == "work":
+            work = self.controller.run_model.work_index.get(node["id"])
+            if work is None:
+                return None
+            folder = plan.root if work.kind == "synthetic_root" else (plan.root / work.relative_path)
+            valid_folder = folder.is_dir() and is_within_resolved(folder, plan.root)
+            open_act = menu.addAction("開啟作品資料夾")
+            open_act.setEnabled(valid_folder)
+            if valid_folder:
+                open_act.triggered.connect(lambda _checked=False, p=folder: self._open_local_path(p))
+            name = plan.root.name if work.kind == "synthetic_root" else work.relative_path
+            menu.addAction("複製作品名稱").triggered.connect(lambda _checked=False, s=name: self._copy_text(s))
+            menu.addAction("複製資料夾路徑").triggered.connect(lambda _checked=False, s=str(folder): self._copy_text(s))
+            return menu
+        if node["kind"] == "track":
+            track = self.controller.run_model.track_index.get(node["id"])
+            state = self.controller.run_model.tracks.get(node["id"])
+            if track is None:
+                return None
+            folder = track.task.audio_path.parent
+            valid_folder = folder.is_dir() and is_within_resolved(folder, plan.root)
+            open_act = menu.addAction("開啟所在資料夾")
+            open_act.setEnabled(valid_folder)
+            if valid_folder:
+                open_act.triggered.connect(lambda _checked=False, p=folder: self._open_local_path(p))
+            menu.addAction("複製音檔名稱").triggered.connect(
+                lambda _checked=False, s=track.task.audio_path.name: self._copy_text(s)
+            )
+            menu.addAction("複製音檔路徑").triggered.connect(
+                lambda _checked=False, s=str(track.task.audio_path): self._copy_text(s)
+            )
+            if state is not None and state.status == "failed":
+                menu.addSeparator()
+                menu.addAction("檢視失敗摘要").triggered.connect(
+                    lambda _checked=False, t=track, st=state: self._show_track_failure_summary(t, st)
+                )
+                error_path = self._track_error_path(track.track_id)
+                if error_path is not None:
+                    menu.addAction("開啟錯誤診斷檔").triggered.connect(
+                        lambda _checked=False, p=error_path: self._open_local_path(p)
+                    )
+            return menu
+        return None
+
+    def _show_tree_context_menu(self, pos):
+        index = self.tree.indexAt(pos)
+        menu = self._build_tree_context_menu(index)
+        if menu is not None:
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
+
     def _safe_close(self):
         # close_ready means native cleanup was verified. Finalize the controller's
         # timer/executor lifecycle before allowing the actual window close.
@@ -917,6 +1101,7 @@ class BatchWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._close_authorized or self.controller.request_close():
+            self._save_window_state()
             QApplication.instance().removeEventFilter(self)
             event.accept()
         else:
