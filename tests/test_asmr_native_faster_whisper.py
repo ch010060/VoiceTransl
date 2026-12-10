@@ -378,3 +378,74 @@ def test_gui_defaults_preflight_health_worker_and_protocol_support_native(tmp_pa
     bad = {**base_event, "payload": {**base_event["payload"], "source": "unknown_source"}}
     with pytest.raises(ProtocolError):
         validate_event(bad, run_id)
+
+
+def test_persistent_native_transcriber_multi_batch_emits_monotonic_progress_per_batch(tmp_path):
+    _make_ct2_model_dir(tmp_path)
+    audio = tmp_path / "long.wav"
+    audio.write_bytes(b"audio")
+
+    class _Info:
+        language = "ja"
+
+    seen_calls = []
+
+    class FakeModel:
+        def __init__(self, *_a, **_kw):
+            pass
+
+    class FakePipeline:
+        def __init__(self, _m):
+            pass
+
+        def transcribe(self, _waveform, **kwargs):
+            seen_calls.append(kwargs)
+            clips = kwargs["clip_timestamps"]
+            # Emit one segment near start and one near end of each clip batch.
+            segs = [
+                _Segment(c["start"] + 0.5, c["end"] - 0.5, f"台詞{int(c['start'])}。")
+                for c in clips
+            ]
+            return iter(segs), _Info()
+
+    clips = [
+        {"start": 0.0, "end": 20.0},
+        {"start": 20.0, "end": 40.0},
+        {"start": 40.0, "end": 60.0},
+        {"start": 60.0, "end": 80.0},
+        {"start": 80.0, "end": 100.0},
+    ]
+    transcriber = PersistentNativeTranscriber(
+        project_root=tmp_path,
+        whisper_model_cls=FakeModel,
+        batched_pipeline_cls=FakePipeline,
+        audio_decoder=lambda _p: np.zeros(16000 * 100, dtype=np.float32),
+        vad_clipper=lambda _w, _c: clips,
+    )
+    reported = []
+    try:
+        cfg = FasterWhisperConfig(
+            model="faster-whisper-large-v3",
+            language=None,  # Also verify detected language locks from batch 1 onto batches 2..3
+            batched=True,
+            batch_size=2,
+            chunk_length=20,
+        )
+        out = transcriber(
+            audio_path=audio,
+            transcribe_srt_path=tmp_path / "long-transcribe.srt",
+            project_root=tmp_path,
+            config=cfg,
+            transcription_progress_callback=lambda r, c, t: reported.append((round(r, 2), round(c, 1), round(t, 1))),
+        )
+        validate_srt(out)
+    finally:
+        transcriber.close()
+
+    assert [len(c["clip_timestamps"]) for c in seen_calls] == [2, 2, 1]
+    assert seen_calls[0].get("language") is None
+    assert seen_calls[1].get("language") == "ja"
+    assert seen_calls[2].get("language") == "ja"
+    # Immediate batch-end progress updates: 40%, 80%, 100% (strictly monotonic, no duplicate 100%).
+    assert reported == [(0.4, 40.0, 100.0), (0.8, 80.0, 100.0), (1.0, 100.0, 100.0)]
+

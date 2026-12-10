@@ -261,6 +261,46 @@ class RunModel(QObject):
             return max(0, self._run_ended_ms - self._run_started_ms) / 1000
         return max(0, self._now_ms() - self._run_started_ms) / 1000
 
+    def track_progress_fraction(self, track_id: str) -> float:
+        """Continuous in-flight progress in [0.0, 0.99] for a running Track."""
+        state = self.tracks.get(track_id)
+        if state is None or state.status != "running":
+            return 0.0
+        stage = state.stage
+        ratio = None if state.ratio is None else min(1.0, max(0.0, float(state.ratio)))
+        mode = self.plan.mode if self.plan is not None else "full"
+        if mode == "transcribe_only":
+            if stage == "asr":
+                return (ratio * 0.95) if ratio is not None else 0.0
+            if stage == "transcript_correction":
+                return 0.97
+            if stage == "copy":
+                return 0.5
+            return 0.0
+        # Full pipeline weights: ASR 0..45%, correction 46%, translation 48..95%, opencc/finalize 96..98%.
+        if stage == "asr":
+            return (ratio * 0.45) if ratio is not None else 0.0
+        if stage == "transcript_correction":
+            return 0.46
+        if stage == "translation":
+            return 0.48 + ((ratio * 0.47) if ratio is not None else 0.0)
+        if stage == "opencc":
+            return 0.96
+        if stage == "traditional_correction":
+            return 0.97
+        if stage == "finalize":
+            return 0.98
+        if stage == "copy":
+            return 0.5
+        return 0.0
+
+    def _active_actionable_fraction(self) -> float:
+        total = 0.0
+        for track_id in self.active_track_ids:
+            if track_id in self._actionable_ids and self.track_index[track_id].work_id in self.selected_work_ids:
+                total += self.track_progress_fraction(track_id)
+        return total
+
     def batch_eta(self) -> float | None:
         if self._run_started_ms is None or self._run_ended_ms is not None or not self.active_track_ids:
             return None
@@ -268,11 +308,12 @@ class RunModel(QObject):
         done = self._counts["actionable_resolved"]
         if done < 1 or done >= total:
             return None
+        effective_done = min(total - 0.01, done + self._active_actionable_fraction())
         origin = self._first_actionable_start_ms if self._first_actionable_start_ms is not None else self._run_started_ms
         elapsed_s = max(0.0, (self._now_ms() - origin) / 1000.0)
-        if elapsed_s < 1.0:
+        if elapsed_s < 1.0 or effective_done <= 0:
             return None
-        return (elapsed_s / done) * (total - done)
+        return (elapsed_s / effective_done) * max(0.0, total - effective_done)
 
     def _set_status(self, track_id, status):
         state, work_id = self.tracks[track_id], self.track_index[track_id].work_id
@@ -459,6 +500,7 @@ class RunModel(QObject):
                 "planned": self._counts["planned"], "resolved": sum(counts[s] for s in RESOLVED),
                 "actionable_planned": self._counts["actionable_planned"],
                 "actionable_resolved": self._counts["actionable_resolved"],
+                "active_actionable_fraction": self._active_actionable_fraction(),
                 "planned_skip": self._counts["planned_skip"],
                 "active_works": len(self.active_work_ids & self.selected_work_ids)}
 
@@ -490,12 +532,25 @@ class RunModel(QObject):
         if not counts["running"] and self._work_unknown_ends[work_id]:
             end = None
         elapsed = None if start is None or end is None else max(0, end - start) / 1000
-        caption = f"{resolved} / {planned} · {resolved / planned:.0%}" if planned else "0 / 0"
+        active_fraction = 0.0
+        if counts["running"]:
+            for tid in self.active_track_ids:
+                if tid in self._planned_ids and self.track_index[tid].work_id == work_id:
+                    active_fraction += self.track_progress_fraction(tid)
+        if planned:
+            if resolved >= planned:
+                progress_ratio = 1.0
+            else:
+                progress_ratio = min(0.99, (resolved + active_fraction) / planned)
+            caption = f"{resolved} / {planned} · {progress_ratio:.0%}"
+        else:
+            progress_ratio = None
+            caption = "0 / 0"
         finished = bool(planned and terminal == planned)
         pending = bool(actionable_planned > actionable_resolved and not finished)
         return {"planned": planned, "resolved": resolved, "status": status, "tone": tone,
                 "actionable_planned": actionable_planned, "actionable_resolved": actionable_resolved,
                 "planned_skip": planned_skip, "pending": pending,
-                "elapsed": elapsed, "progress": {"mode": "aggregate", "ratio": resolved / planned if planned else None,
+                "elapsed": elapsed, "progress": {"mode": "aggregate", "ratio": progress_ratio,
                 "caption": caption}, "finished": finished,
                 "failed": counts["failed"], "active": bool(counts["running"])}
