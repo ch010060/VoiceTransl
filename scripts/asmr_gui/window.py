@@ -56,6 +56,7 @@ class BatchProgressBar(QWidget):
         super().__init__(parent)
         self._value = 0
         self._maximum = 1
+        self._ratio = 0.0
         self._caption = "尚未載入音軌"
         self._tone = "info"
         self.setFixedHeight(22)
@@ -68,14 +69,23 @@ class BatchProgressBar(QWidget):
     def maximum(self) -> int:
         return self._maximum
 
+    def ratio(self) -> float:
+        return self._ratio
+
     def format(self) -> str:
         return self._caption
 
     def set_progress(self, resolved: int, planned: int, tone: str, *,
-                     skipped: int = 0, eta: float | None = None, all_skipped: bool = False) -> None:
+                     skipped: int = 0, eta: float | None = None, all_skipped: bool = False,
+                     active_fraction: float = 0.0) -> None:
         if planned > 0:
-            pct = int(round((resolved / planned) * 100))
             new_val, new_max = min(resolved, planned), planned
+            if resolved >= planned:
+                new_ratio = 1.0
+                pct = 100
+            else:
+                new_ratio = min(0.99, max(0.0, (resolved + max(0.0, active_fraction)) / planned))
+                pct = min(99, int(round(new_ratio * 100)))
             if all_skipped:
                 new_cap = f"全部 {planned} 軌已略過 · 100%" if resolved >= planned else f"全部 {planned} 軌已有字幕 · {pct}%"
             else:
@@ -86,9 +96,9 @@ class BatchProgressBar(QWidget):
                     parts.append(f"剩餘約 {format_elapsed(eta)}")
                 new_cap = " · ".join(parts)
         else:
-            new_val, new_max, new_cap = 0, 1, "尚未載入音軌"
-        if (new_val, new_max, new_cap, tone) != (self._value, self._maximum, self._caption, self._tone):
-            self._value, self._maximum, self._caption, self._tone = new_val, new_max, new_cap, tone
+            new_val, new_max, new_ratio, new_cap = 0, 1, 0.0, "尚未載入音軌"
+        if (new_val, new_max, new_ratio, new_cap, tone) != (self._value, self._maximum, self._ratio, self._caption, self._tone):
+            self._value, self._maximum, self._ratio, self._caption, self._tone = new_val, new_max, new_ratio, new_cap, tone
             self.update()
 
     def paintEvent(self, event):
@@ -98,7 +108,7 @@ class BatchProgressBar(QWidget):
         painter.setPen(QPen(QColor("#354e68"), 1))
         painter.setBrush(QColor("#101c28"))
         painter.drawRoundedRect(rect, 5, 5)
-        ratio = (self._value / self._maximum) if self._maximum > 0 else 0.0
+        ratio = self._ratio
         color = QColor(THEME.get(self._tone, THEME["info"]))
         if ratio > 0:
             fill = QRectF(rect)
@@ -791,6 +801,7 @@ class BatchWindow(QMainWindow):
                 tone,
                 skipped=planned_skip,
                 eta=self.controller.run_model.batch_eta(),
+                active_fraction=summary.get("active_actionable_fraction", 0.0),
             )
         else:
             self.batch_progress.set_progress(

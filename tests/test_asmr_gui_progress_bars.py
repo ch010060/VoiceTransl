@@ -251,3 +251,73 @@ def test_reconciliation_preserves_latest_worker_offset_after_interruption(app, t
     })
     assert model.batch_elapsed() == 120.0
 
+
+def test_live_aggregate_work_and_batch_progress_tracks_asr_and_translation(app, tmp_path):
+    lib = tmp_path / "lib"
+    for name in ("RJ001/01.wav", "RJ001/02.wav"):
+        p = lib / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"RIFF" + name.encode("utf-8"))
+
+    # 1. Full mode: ASR and translation progress smoothly advance Work & Batch bars without inflating resolved count.
+    plan = build_execution_plan(lib, mode="full")
+    ctrl = Controller(state_root=tmp_path / "state", project_root=tmp_path)
+    window = BatchWindow(ctrl)
+    try:
+        run_id = str(uuid4())
+        ctrl.run_model.begin_run(plan, run_id)
+        t1, t2 = plan.planned_tracks[0], plan.planned_tracks[1]
+
+        def send(track, name, rev, *, stage=None, status="running", elapsed_ms=1000, payload=None):
+            ctrl.run_model.apply_event({
+                "event": name, "run_id": run_id, "work_id": track.work_id, "track_id": track.track_id,
+                "track_revision": rev, "stage": stage, "status": status, "elapsed_ms": elapsed_ms,
+                "payload": payload or {},
+            })
+
+        send(t1, "track_started", 1, status="running", elapsed_ms=100)
+        send(t1, "asr_progress", 2, stage="asr", elapsed_ms=2000,
+             payload={"reported_ratio": 0.5, "current_audio_s": 50.0, "total_audio_s": 100.0, "source": "native_ct2_segment"})
+        window._sync()
+        work_summary = ctrl.run_model.work_summary(t1.work_id)
+        assert work_summary["resolved"] == 0
+        assert 0.10 < work_summary["progress"]["ratio"] < 0.15
+        assert work_summary["progress"]["caption"] == "0 / 2 · 11%"
+        assert window.batch_progress.value() == 0 and window.batch_progress.maximum() == 2
+        assert window.batch_progress.ratio() == pytest.approx(0.1125, abs=1e-3)
+        assert "0 / 2 軌 · 11%" in window.batch_progress.format()
+
+        send(t1, "translation_progress", 3, stage="translation", elapsed_ms=5000,
+             payload={"reported_ratio": 0.5, "completed_chunks": 4, "total_chunks": 8})
+        window._sync()
+        work_summary = ctrl.run_model.work_summary(t1.work_id)
+        assert work_summary["progress"]["caption"] == "0 / 2 · 36%"
+        assert "0 / 2 軌 · 36%" in window.batch_progress.format()
+
+        # Even if both tracks reach finalize, incomplete Work/Batch strictly cap at 99% (never 100%).
+        send(t1, "stage_changed", 4, stage="finalize", elapsed_ms=6000, payload={"progress_mode": "indeterminate"})
+        send(t2, "track_started", 1, status="running", elapsed_ms=6100)
+        send(t2, "stage_changed", 2, stage="finalize", elapsed_ms=6200, payload={"progress_mode": "indeterminate"})
+        window._sync()
+        assert ctrl.run_model.work_summary(t1.work_id)["progress"]["ratio"] <= 0.99
+        assert window.batch_progress.ratio() <= 0.99
+        assert "100%" not in window.batch_progress.format()
+    finally:
+        window.close()
+        window.deleteLater()
+        app.processEvents()
+
+    # 2. transcribe_only mode: ASR ratio maps directly across 0..95% of each track.
+    plan_tr = build_execution_plan(lib, mode="transcribe_only")
+    model_tr = RunModel()
+    run_id_tr = str(uuid4())
+    model_tr.begin_run(plan_tr, run_id_tr)
+    t1 = plan_tr.planned_tracks[0]
+    model_tr.apply_event({
+        "event": "asr_progress", "run_id": run_id_tr, "work_id": t1.work_id, "track_id": t1.track_id,
+        "track_revision": 1, "stage": "asr", "status": "running", "elapsed_ms": 1000,
+        "payload": {"reported_ratio": 0.5, "current_audio_s": 50.0, "total_audio_s": 100.0, "source": "native_ct2_segment"},
+    })
+    assert model_tr.work_summary(t1.work_id)["progress"]["caption"] == "0 / 2 · 24%"
+
+

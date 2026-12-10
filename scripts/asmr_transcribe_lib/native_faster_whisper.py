@@ -460,25 +460,68 @@ class PersistentNativeTranscriber:
                 else nullcontext()
             )
             with gpu_ctx:
-                if config.batched:
-                    segments_iter, _info = pipeline.transcribe(prepared.waveform, **kwargs)
-                else:
-                    segments_iter, _info = model.transcribe(prepared.waveform, **kwargs)
-
                 collected = []
                 last_report = 0.0
+                last_reported_s = -1.0
                 total_s = prepared.duration_s
-                for seg in segments_iter:
-                    self._checkpoint()
-                    collected.append(seg)
-                    if transcription_progress_callback is not None and total_s > 0:
-                        now = time.monotonic()
-                        current_s = min(max(0.0, float(getattr(seg, "end", 0.0))), total_s)
-                        if now - last_report >= _PROGRESS_MIN_INTERVAL_S:
-                            last_report = now
-                            transcription_progress_callback(min(current_s / total_s, 1.0), current_s, total_s)
 
-                if transcription_progress_callback is not None and total_s > 0 and collected:
+                def _emit_progress(current_s: float, *, force: bool = False) -> None:
+                    nonlocal last_report, last_reported_s
+                    if transcription_progress_callback is None or total_s <= 0:
+                        return
+                    clamped_s = min(max(0.0, current_s), total_s)
+                    if clamped_s < last_reported_s:
+                        clamped_s = last_reported_s
+                    now = time.monotonic()
+                    if force:
+                        if clamped_s <= last_reported_s:
+                            return
+                    elif now - last_report < _PROGRESS_MIN_INTERVAL_S:
+                        return
+                    last_report = now
+                    last_reported_s = clamped_s
+                    transcription_progress_callback(min(clamped_s / total_s, 1.0), clamped_s, total_s)
+
+                batch_size = max(1, int(config.batch_size))
+                if config.batched and clips and len(clips) > batch_size:
+                    # Run clips in exact GPU batch slices so progress callbacks and
+                    # cancellation checkpoints fire immediately after each GPU batch.
+                    for start_idx in range(0, len(clips), batch_size):
+                        self._checkpoint()
+                        batch_clips = clips[start_idx : start_idx + batch_size]
+                        batch_kwargs = {**kwargs, "clip_timestamps": batch_clips}
+                        segments_iter, info = pipeline.transcribe(prepared.waveform, **batch_kwargs)
+                        if kwargs.get("language") is None:
+                            detected = getattr(info, "language", None)
+                            if detected:
+                                kwargs["language"] = detected
+                        batch_max_s = 0.0
+                        for seg in segments_iter:
+                            self._checkpoint()
+                            collected.append(seg)
+                            seg_end = float(getattr(seg, "end", 0.0))
+                            if seg_end > batch_max_s:
+                                batch_max_s = seg_end
+                        batch_end_s = max(batch_max_s, float(batch_clips[-1]["end"]))
+                        _emit_progress(batch_end_s, force=True)
+                else:
+                    if config.batched:
+                        segments_iter, _info = pipeline.transcribe(prepared.waveform, **kwargs)
+                    else:
+                        segments_iter, _info = model.transcribe(prepared.waveform, **kwargs)
+                    max_seg_s = 0.0
+                    for seg in segments_iter:
+                        self._checkpoint()
+                        collected.append(seg)
+                        seg_end = float(getattr(seg, "end", 0.0))
+                        if seg_end > max_seg_s:
+                            max_seg_s = seg_end
+                        _emit_progress(seg_end)
+                    if max_seg_s > last_reported_s:
+                        _emit_progress(max_seg_s, force=True)
+
+                if (transcription_progress_callback is not None and total_s > 0
+                        and collected and last_reported_s < total_s):
                     transcription_progress_callback(1.0, total_s, total_s)
 
             self._checkpoint()
