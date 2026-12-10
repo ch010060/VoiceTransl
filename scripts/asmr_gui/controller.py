@@ -20,7 +20,8 @@ from scripts.asmr_transcribe_lib.gui_plan import PlanRejected, build_execution_p
 from scripts.asmr_transcribe_lib.gui_plan_io import decode_plan, encode_plan, load_plan, save_plan
 from scripts.asmr_transcribe_lib.gui_protocol import JSONLDecoder, ProtocolError
 from scripts.asmr_transcribe_lib.gui_results import (
-    atomic_json, discover_interrupted_provenance, read_json, reconcile_run, resume_provenance, safe_ref,
+    atomic_json, cleanup_interrupted_residuals, discover_interrupted_provenance,
+    read_json, reconcile_run, resume_provenance, safe_ref,
 )
 from .run_model import RunModel
 from .diagnostics import DiagnosticLog, plan_rejection_diagnostic
@@ -410,10 +411,20 @@ class Controller(QObject):
     def _freeze(self, intent):
         if intent.catalog is None:
             raise ValueError("catalog is unavailable")
-        # Validate the displayed scan before an explicit new selection/config plan.
-        # The new plan is rejected if catalog/group membership changed underneath.
-        if any(file_stamp(path) != stamp for path, stamp in intent.catalog.inventory):
-            raise ValueError("catalog inventory changed; rescan required")
+        root_resolved = Path(intent.root).resolve()
+        has_prior_run = any(Path(r).resolve() == root_resolved for _, _, _, r in intent.resume_runs)
+        proofs = self._provenance(intent)
+        if has_prior_run:
+            # Our own prior run may have written subtitle outputs; still require
+            # all source audio stamps to match the displayed catalog.
+            source_paths = {track.task.audio_path for track in intent.catalog.tracks}
+            if any(file_stamp(path) != stamp for path, stamp in intent.catalog.inventory if path in source_paths):
+                raise ValueError("catalog inventory changed; rescan required")
+        else:
+            # Validate the displayed scan before an explicit new selection/config plan.
+            # The new plan is rejected if catalog/group membership changed underneath.
+            if any(file_stamp(path) != stamp for path, stamp in intent.catalog.inventory):
+                raise ValueError("catalog inventory changed; rescan required")
         try:
             encode_plan(intent.catalog)
         except PlanRejected as exc:
@@ -421,16 +432,36 @@ class Controller(QObject):
             raise
         if intent.stop.is_set():
             return None
+        settings = json.loads(intent.settings_json)
         try:
             plan = build_execution_plan(intent.root, mode=intent.mode,
                 selected_work_ids=intent.selected, limit=intent.limit,
-                settings=json.loads(intent.settings_json), provenance=self._provenance(intent), skip_existing_subtitles=True)
+                settings=settings, provenance=proofs, skip_existing_subtitles=True)
         except PlanRejected as exc:
             exc.diagnostic_origin = "plan_construction"
             raise
         old = [(track.track_id, track.source_stamp) for track in intent.catalog.tracks]
         if old != [(track.track_id, track.source_stamp) for track in plan.tracks] or intent.catalog.duplicate_groups != plan.duplicate_groups:
             raise ValueError("catalog changed; rescan required")
+        if any(issue.code == "UNVERIFIED_LEGACY" for issue in plan.issues):
+            matching_proofs = tuple(p for p in proofs if p.settings_hash == plan.settings_hash)
+            cleaned = cleanup_interrupted_residuals(
+                self.state_root,
+                intent.root,
+                verified_proofs=matching_proofs,
+                selected_work_ids=intent.selected,
+            )
+            if cleaned:
+                self._post(intent, "run_log", [(f"已自動清理上次中斷殘留暫存檔 · {len(cleaned)} 個", "")])
+                try:
+                    plan = build_execution_plan(intent.root, mode=intent.mode,
+                        selected_work_ids=intent.selected, limit=intent.limit,
+                        settings=settings, provenance=proofs, skip_existing_subtitles=True)
+                except PlanRejected as exc:
+                    exc.diagnostic_origin = "plan_construction"
+                    raise
+                if old != [(track.track_id, track.source_stamp) for track in plan.tracks] or intent.catalog.duplicate_groups != plan.duplicate_groups:
+                    raise ValueError("catalog changed; rescan required")
         try:
             plan.assert_ready()
         except PlanRejected as exc:
