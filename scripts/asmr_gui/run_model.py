@@ -83,7 +83,10 @@ class RunModel(QObject):
         self.track_index = {}
         self.active_track_ids: set[str] = set()
         self.active_work_ids: set[str] = set()
+        self._pending_work_ids: set[str] = set()
+        self._failed_work_ids: set[str] = set()
         self._planned_ids: set[str] = set()
+        self._actionable_ids: set[str] = set()
         self._counts = Counter()
         self._work_counts = {}
         self._work_start = {}
@@ -94,6 +97,7 @@ class RunModel(QObject):
         self._clock = time.monotonic()
         self._run_started_ms: int | None = None
         self._run_ended_ms: int | None = None
+        self._first_actionable_start_ms: int | None = None
 
     def _assert_thread(self):
         if QThread.currentThread() != self.thread():
@@ -119,6 +123,7 @@ class RunModel(QObject):
                                   if plan else set())
         excluded = set(plan.excluded_track_ids) if plan else set()
         self._planned_ids = set(self.track_index) - excluded
+        self._actionable_ids = {key for key in self._planned_ids if self.track_index[key].task.action != "skip"}
         self.tracks = {key: TrackState(status="excluded" if key in excluded else "ready",
                        warnings=("unverified_legacy",) if t.verification == "unverified_legacy" else (),
                        reason=t.task.reason) for key, t in self.track_index.items()}
@@ -129,15 +134,25 @@ class RunModel(QObject):
         self._counts = Counter()
         self.active_track_ids.clear()
         self.active_work_ids.clear()
+        self._pending_work_ids.clear()
+        self._failed_work_ids.clear()
         for key in self._planned_ids:
             work_id = self.track_index[key].work_id
             self._work_counts[work_id]["planned"] += 1
             self._work_counts[work_id]["ready"] += 1
+            if key in self._actionable_ids:
+                self._work_counts[work_id]["actionable_planned"] += 1
+            else:
+                self._work_counts[work_id]["planned_skip"] += 1
             self._work_warnings[work_id] += bool(self.tracks[key].warnings)
+        for work_id, work in self.work_index.items():
+            if work.track_ids:
+                self._refresh_work_flags(work_id)
         for work_id in self.selected_work_ids:
             self._counts.update(self._work_counts[work_id])
         self._worker_ms, self._clock = 0, time.monotonic()
         self._run_started_ms, self._run_ended_ms = None, None
+        self._first_actionable_start_ms = None
         self.changed.emit({"reset": True})
 
     def begin_run(self, plan, run_id):
@@ -164,11 +179,14 @@ class RunModel(QObject):
         self.selection_changed.emit()
         return True
 
-    def set_all_works_selected(self, selected: bool) -> bool:
+    def set_selected_work_ids(self, work_ids) -> bool:
         self._assert_thread()
         if self.locked:
             return False
-        target = {work_id for work_id, work in self.work_index.items() if work.track_ids} if selected else set()
+        target = {
+            work_id for work_id in work_ids
+            if work_id in self.work_index and self.work_index[work_id].track_ids
+        }
         if target == self.selected_work_ids:
             return True
         changed_ids = tuple(self.selected_work_ids ^ target)
@@ -179,6 +197,35 @@ class RunModel(QObject):
         self.changed.emit({"work_ids": changed_ids})
         self.selection_changed.emit()
         return True
+
+    def set_all_works_selected(self, selected: bool) -> bool:
+        target = self.work_index.keys() if selected else ()
+        return self.set_selected_work_ids(target)
+
+    def _refresh_work_flags(self, work_id: str) -> None:
+        counts = self._work_counts.get(work_id)
+        if not counts:
+            self._pending_work_ids.discard(work_id)
+            self._failed_work_ids.discard(work_id)
+            return
+        planned = counts["planned"]
+        resolved = sum(counts[s] for s in RESOLVED)
+        terminal = resolved + counts["not_started"]
+        finished = bool(planned and terminal == planned)
+        if counts["actionable_planned"] > counts["actionable_resolved"] and not finished:
+            self._pending_work_ids.add(work_id)
+        else:
+            self._pending_work_ids.discard(work_id)
+        if counts["failed"] > 0:
+            self._failed_work_ids.add(work_id)
+        else:
+            self._failed_work_ids.discard(work_id)
+
+    def pending_work_ids(self) -> set[str]:
+        return set(self._pending_work_ids)
+
+    def failed_work_ids(self) -> set[str]:
+        return set(self._failed_work_ids)
 
     def active_stage_counts(self) -> dict[str, int]:
         counts = {"asr": 0, "translation": 0, "waiting": 0, "other": 0}
@@ -214,6 +261,19 @@ class RunModel(QObject):
             return max(0, self._run_ended_ms - self._run_started_ms) / 1000
         return max(0, self._now_ms() - self._run_started_ms) / 1000
 
+    def batch_eta(self) -> float | None:
+        if self._run_started_ms is None or self._run_ended_ms is not None or not self.active_track_ids:
+            return None
+        total = self._counts["actionable_planned"]
+        done = self._counts["actionable_resolved"]
+        if done < 1 or done >= total:
+            return None
+        origin = self._first_actionable_start_ms if self._first_actionable_start_ms is not None else self._run_started_ms
+        elapsed_s = max(0.0, (self._now_ms() - origin) / 1000.0)
+        if elapsed_s < 1.0:
+            return None
+        return (elapsed_s / done) * (total - done)
+
     def _set_status(self, track_id, status):
         state, work_id = self.tracks[track_id], self.track_index[track_id].work_id
         old = state.status
@@ -228,6 +288,12 @@ class RunModel(QObject):
         if work_id in self.selected_work_ids:
             self._counts[old] -= 1
             self._counts[status] += 1
+        if track_id in self._actionable_ids:
+            delta = int(status in RESOLVED) - int(old in RESOLVED)
+            if delta:
+                counts["actionable_resolved"] += delta
+                if work_id in self.selected_work_ids:
+                    self._counts["actionable_resolved"] += delta
         if status == "running":
             self.active_track_ids.add(track_id)
         else:
@@ -236,6 +302,7 @@ class RunModel(QObject):
             self.active_work_ids.add(work_id)
         else:
             self.active_work_ids.discard(work_id)
+        self._refresh_work_flags(work_id)
 
     def _notify(self, track_ids):
         if track_ids:
@@ -288,6 +355,11 @@ class RunModel(QObject):
         if name == "track_started":
             state.started_ms = elapsed_ms
             self._work_start[work_id] = min(self._work_start.get(work_id, elapsed_ms), elapsed_ms)
+            if track_id in self._actionable_ids:
+                self._first_actionable_start_ms = (
+                    elapsed_ms if self._first_actionable_start_ms is None
+                    else min(self._first_actionable_start_ms, elapsed_ms)
+                )
         stage = event.get("stage")
         if stage != state.stage:
             state.ratio = None
@@ -385,6 +457,9 @@ class RunModel(QObject):
         return {**counts, "total_works": len(self.work_index), "selectable_works": selectable,
                 "selected_works": len(self.selected_work_ids),
                 "planned": self._counts["planned"], "resolved": sum(counts[s] for s in RESOLVED),
+                "actionable_planned": self._counts["actionable_planned"],
+                "actionable_resolved": self._counts["actionable_resolved"],
+                "planned_skip": self._counts["planned_skip"],
                 "active_works": len(self.active_work_ids & self.selected_work_ids)}
 
     def work_summary(self, work_id) -> dict:
@@ -392,6 +467,9 @@ class RunModel(QObject):
         planned = counts["planned"]
         resolved = sum(counts[s] for s in RESOLVED)
         terminal = resolved + counts["not_started"]
+        actionable_planned = counts["actionable_planned"]
+        actionable_resolved = counts["actionable_resolved"]
+        planned_skip = counts["planned_skip"]
         if not planned:
             status, tone = "empty", "muted"
         elif counts["failed"]:
@@ -413,7 +491,11 @@ class RunModel(QObject):
             end = None
         elapsed = None if start is None or end is None else max(0, end - start) / 1000
         caption = f"{resolved} / {planned} · {resolved / planned:.0%}" if planned else "0 / 0"
+        finished = bool(planned and terminal == planned)
+        pending = bool(actionable_planned > actionable_resolved and not finished)
         return {"planned": planned, "resolved": resolved, "status": status, "tone": tone,
+                "actionable_planned": actionable_planned, "actionable_resolved": actionable_resolved,
+                "planned_skip": planned_skip, "pending": pending,
                 "elapsed": elapsed, "progress": {"mode": "aggregate", "ratio": resolved / planned if planned else None,
-                "caption": caption}, "finished": bool(planned and terminal == planned),
+                "caption": caption}, "finished": finished,
                 "failed": counts["failed"], "active": bool(counts["running"])}
