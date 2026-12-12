@@ -404,6 +404,8 @@ class RunStore:
             # A skip records an existing file, never certifies a completed stage.
             warnings = ["unverified_legacy"] if track.verification == "unverified_legacy" else []
         warnings.extend(native_warnings)
+        if "ASR_HIGH_REPETITION" in event.warnings:
+            warnings.append("ASR_HIGH_REPETITION")
         normalization = self.normalizations.get(track.track_id)
         for warning in (WARNING_CODE, FALLBACK_WARNING_CODE):
             if warning in event.warnings:

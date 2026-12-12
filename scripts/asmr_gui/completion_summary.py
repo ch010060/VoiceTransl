@@ -41,6 +41,8 @@ def summarize(plan, result):
             failed_works.add(work)
             code = record.get("reason")
             label = {"TRANSLATION_FAILED": "字幕翻譯", "OPENCC_FAILED": "繁體轉換",
+                     "ASR_EMPTY_TRANSCRIPT": "轉錄無字幕", "SRT_FORMAT_INVALID": "字幕格式",
+                     "SRT_VALIDATION_FAILED": "字幕驗證",
                      "ASR_PROCESS_FAILED": "語音辨識", "ASR_EXECUTION_FAILED": "語音辨識",
                      "SRT_TIMESTAMP_ORDER_INVALID": "字幕時間軸"}.get(code, "其他處理")
             failures[label] += 1
@@ -52,7 +54,9 @@ def summarize(plan, result):
             items.append("已使用時間軸容錯修復")
         elif WARNING_CODE in flags:
             items.append("字幕時間軸已修復")
-        if flags - {WARNING_CODE, FALLBACK_WARNING_CODE}:
+        if "ASR_HIGH_REPETITION" in flags:
+            items.append("轉錄內容高度重複")
+        if flags - {WARNING_CODE, FALLBACK_WARNING_CODE, "ASR_HIGH_REPETITION"}:
             items.append("其他字幕警告")
         warnings.update(items)
         state = result.get("intermediate_cleanup", {}).get(key, {}).get("status")

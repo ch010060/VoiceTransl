@@ -10,6 +10,8 @@ NORMALIZATION_REJECTIONS = {
 }
 
 ERROR_REASONS = {
+    "ASR_EMPTY_TRANSCRIPT": "語音辨識未產生字幕段落，請核對原音及辨識結果",
+    "SRT_FORMAT_INVALID": "轉錄字幕格式不合法",
     "ASR_PROCESS_FAILED": "語音辨識程序未正常完成",
     "ASR_EXECUTION_FAILED": "語音辨識呼叫失敗",
     "ASR_OUTPUT_MISSING": "語音辨識未產生預期輸出",
@@ -89,6 +91,9 @@ def srt_failure(error, path):
             previous = (left, block.timestamp)
         details = {"anomaly_count": len(defects), "examples": defects[:5], "automatic_repair": "DEFERRED"}
     if rejected:
-        code = "SRT_TIMESTAMP_ORDER_INVALID"
+        if error.category == "empty":
+            code = "ASR_EMPTY_TRANSCRIPT"
+        elif error.category in {"index", "format", "timestamp_range"}:
+            code = "SRT_FORMAT_INVALID"
         details.update(normalization_rejection=error.category, automatic_repair="REJECTED")
     return ExecutionFailure(code, error, details)
