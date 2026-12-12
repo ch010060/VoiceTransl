@@ -239,6 +239,7 @@ def _run(plan, args, run_dir, stream, adapters, failure_context):
         )
         results = run_plan(plan, project_root=Path(args.project_root), observer=store.observer,
                            cancel_token=token, normalization_store=store.record_normalization,
+                           rescue_store=store.record_rescue,
                            intermediate_store=store.intermediate_cleanup.capture, **selected)
     finally:
         if selected:

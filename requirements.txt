@@ -19,6 +19,7 @@ faster-whisper
 librosa
 onnx
 soundfile
+scipy
 onnxruntime-directml
 openpyxl
 orjson

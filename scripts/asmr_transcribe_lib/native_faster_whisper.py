@@ -537,6 +537,16 @@ class PersistentNativeTranscriber:
                 tmp_path.unlink(missing_ok=True)
             return target_srt
 
+    def rescue_stereo(self, audio, raw, checkpoint):
+        """Reuse the active model and the same GPU exclusivity as primary ASR."""
+        from .stereo_rescue import rescue_stereo
+
+        with self._lock:
+            checkpoint()
+            gate = self._gpu_gate.exclusive(self._cancel_token) if self._gpu_gate is not None else nullcontext()
+            with gate:
+                return rescue_stereo(raw, audio, self._model, checkpoint)
+
     def close(self) -> None:
         self._closed = True
         if self._prefetched is not None:

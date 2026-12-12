@@ -23,6 +23,7 @@ from .gui_errors import ExecutionFailure, failure_record, srt_failure
 from .srt_normalization import normalize_srt_bytes, TimestampOrderError, WARNING_CODE, FALLBACK_WARNING_CODE
 from .work_prompt import build_work_initial_prompt
 from .srt_utils import parse_srt_file
+from .stereo_rescue import WARNING as RESCUE_WARNING, has_stereo_target
 
 
 _BYTES_PER_SECOND_BY_EXT = {
@@ -177,6 +178,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
              observer: Callable[[PipelineEvent], None] | None = None,
              cancel_token: CancellationToken | None = None,
              normalization_store: Callable | None = None,
+             rescue_store: Callable | None = None,
              intermediate_store: Callable | None = None) -> list[TrackOutcome]:
     """Execute a checked plan through the existing scheduler (no new scheduler).
 
@@ -284,7 +286,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                     intermediate_store(track.track_id, path)
 
         def check_normalized_outputs():
-            if timestamp_warnings:
+            if normalized_stamp is not None:
                 token.checkpoint()
                 if file_stamp(task.audio_path) != track.source_stamp:
                     raise ValueError("source changed after normalization")
@@ -325,6 +327,8 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                 token.checkpoint()
                 if file_stamp(task.audio_path) != track.source_stamp:
                     raise ValueError("source changed during ASR")
+                replacement = None
+                blocks = None
                 try:
                     validate_srt(Path(result))
                 except ValueError:
@@ -338,12 +342,33 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                     if normalization_store is None:
                         raise TimestampOrderError("audit_store_required")
                     normalization_store(track.track_id, raw, normalized, changes)
+                    replacement = normalized
+                else:
+                    from .cli import DEFAULT_ASMR_INITIAL_PROMPT
+                    blocks = parse_srt_file(Path(result))
+                    if (rescue_store is not None and isinstance(transcriber, PersistentNativeTranscriber)
+                            and settings["transcribe_backend"] == "native" and settings["fast_transcribe"]
+                            and settings["src_lang"] == "ja"
+                            and settings["initial_prompt"] == DEFAULT_ASMR_INITIAL_PROMPT
+                            and has_stereo_target(blocks, DEFAULT_ASMR_INITIAL_PROMPT)):
+                        stamp = file_stamp(Path(result))
+                        raw = Path(result).read_bytes()
+                        if hashlib.sha256(raw).hexdigest() != stamp[-1]:
+                            raise ValueError("ASR output changed before stereo retry")
+                        rescue = transcriber.rescue_stereo(task.audio_path, raw, token.checkpoint)
+                        if rescue:
+                            replacement, evidence = rescue
+                            token.checkpoint()
+                            rescue_store(track.track_id, raw, replacement, evidence)
+                            changes = None
+                if replacement is not None:
+                    blocks = None
                     temporary = task.transcribe_srt_path.with_name(task.transcribe_srt_path.name + ".tmp")
                     created = False
                     try:
                         with temporary.open("xb") as output:
                             created = True
-                            output.write(normalized)
+                            output.write(replacement)
                             output.flush()
                             os.fsync(output.fileno())
                         validate_srt(temporary)
@@ -353,17 +378,20 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                             raise ValueError("source or ASR output changed before normalization publication")
                         os.replace(temporary, result)
                         normalized_stamp = file_stamp(Path(result))
-                        if normalized_stamp[-1] != hashlib.sha256(normalized).hexdigest():
+                        if normalized_stamp[-1] != hashlib.sha256(replacement).hexdigest():
                             raise ValueError("normalized ASR output changed during publication")
                     finally:
                         if created:
                             temporary.unlink(missing_ok=True)
-                    timestamp_warnings.append(WARNING_CODE)
-                    if changes[0].get("fallback"):
-                        timestamp_warnings.append(FALLBACK_WARNING_CODE)
+                    if changes is None:
+                        quality_warnings.append(RESCUE_WARNING)
+                    else:
+                        timestamp_warnings.append(WARNING_CODE)
+                        if changes[0].get("fallback"):
+                            timestamp_warnings.append(FALLBACK_WARNING_CODE)
                 # Repetition is common in ASMR. Flag only sustained dominance for
                 # listening review, without modifying text or skipping translation.
-                counts = Counter(" ".join(block.text).strip() for block in parse_srt_file(Path(result)))
+                counts = Counter(" ".join(block.text).strip() for block in (blocks or parse_srt_file(Path(result))))
                 counts.pop("", None)
                 total = sum(counts.values())
                 if total >= 20 and max(counts.values()) * 2 >= total:

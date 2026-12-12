@@ -20,6 +20,7 @@ from .gui_errors import ERROR_REASONS, curate_failure
 from .gui_logging import DiagnosticLog, RunLogFormatter
 from .planner import AUDIO_EXTENSIONS
 from .scan_cache import is_within_resolved
+from .stereo_rescue import POLICY as RESCUE_POLICY, WARNING as RESCUE_WARNING, replay_rescue
 from .srt_normalization import (normalize_srt_bytes, WARNING_CODE, MAX_BACKWARD_MS_PER_CUE,
                                 MAX_REVERSED_CUES, MAX_REVERSED_PERCENT, FALLBACK_WARNING_CODE)
 
@@ -232,6 +233,7 @@ class RunStore:
         self.controls = {}
         self.reused_tracks = set()
         self.normalizations = {}
+        self.rescues = {}
         self._asr_checkpoints: dict[str, dict] = {}
         self.intermediate_cleanup = IntermediateCleanup(plan, ownership_check)
         self._work_cleanup, self._pending_cleanup = {}, {}
@@ -257,6 +259,31 @@ class RunStore:
     def _save_state(self):
         self.state["counts"] = _summary(self.state["tracks"])
         atomic_json(self.run_dir / "state.json", self.state)
+
+    def record_rescue(self, track_id, raw, candidate, evidence):
+        """Keep original ASR and replayable local votes outside the library."""
+        with self.lock:
+            track = self.plan.track_index[track_id]
+            if (track_id in self.rescues or track_id in self.normalizations
+                    or track.task.action != "process" or track.shared_output_owner
+                    or self.state["tracks"][track_id].get("status") != "running"
+                    or self.run_dir.is_relative_to(self.plan.root.resolve())
+                    or dict(self.plan.inventory)[track.task.transcribe_srt_path][-1] is not None
+                    or file_stamp(track.task.audio_path) != track.source_stamp
+                    or replay_rescue(raw, evidence) != candidate):
+                raise ProtocolError("invalid fresh stereo rescue")
+            ref = f"logs/stereo-rescue/{track_id}.json"
+            path = safe_ref(self.run_dir, ref)
+            audit = {"policy": RESCUE_POLICY, "track_id": track_id, "run_id": self.run_id,
+                     "plan_hash": self.plan.plan_hash, "source_stamp": list(track.source_stamp),
+                     "settings_hash": self.plan.settings_hash, "raw": raw.decode("utf8"),
+                     "evidence": evidence, "candidate_hash": hashlib.sha256(candidate).hexdigest()}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(_json_bytes(audit))
+                stream.flush()
+                os.fsync(stream.fileno())
+            self.rescues[track_id] = {"ref": ref, "hash": _digest(audit)}
 
     def record_normalization(self, track_id, raw, normalized, changes):
         """Private, run-owned evidence prepared before replacing a fresh ASR file.
@@ -404,6 +431,8 @@ class RunStore:
             # A skip records an existing file, never certifies a completed stage.
             warnings = ["unverified_legacy"] if track.verification == "unverified_legacy" else []
         warnings.extend(native_warnings)
+        if RESCUE_WARNING in event.warnings:
+            warnings.append(RESCUE_WARNING)
         if "ASR_HIGH_REPETITION" in event.warnings:
             warnings.append("ASR_HIGH_REPETITION")
         normalization = self.normalizations.get(track.track_id)
@@ -431,6 +460,9 @@ class RunStore:
             except OSError:
                 error["diagnostic_ref"] = "receipts/" + track.track_id + ".json"
             receipt.update(error=error, error_code=error["code"])
+        if track.track_id in self.rescues:
+            receipt["stereo_rescue"] = self.rescues[track.track_id]
+        _verify_rescue(self.run_dir, receipt)
         if normalization is not None:
             receipt["timestamp_normalization"] = normalization
             _verify_normalization(self.run_dir, receipt)
@@ -647,6 +679,32 @@ def _validate_identity(record, run_id, plan_hash):
         raise ProtocolError("stored run or plan identity mismatch")
 
 
+def _verify_rescue(run_dir, receipt):
+    link = receipt.get("stereo_rescue")
+    warned = RESCUE_WARNING in receipt["warnings"]
+    if link is None:
+        if warned:
+            raise ProtocolError("stereo rescue warning lacks evidence")
+        return
+    ref = f"logs/stereo-rescue/{receipt['track_id']}.json"
+    if (not isinstance(link, dict) or link.get("ref") != ref
+            or receipt["status"] in {"copied", "skipped", "not_started"}
+            or receipt.get("shared_output_owner") or receipt.get("timestamp_normalization")
+            or (not warned and receipt["status"] in {"success", "transcribed"})):
+        raise ProtocolError("invalid stereo rescue receipt")
+    try:
+        audit = read_json(safe_ref(run_dir, ref))
+        if (_digest(audit) != link.get("hash") or audit["policy"] != RESCUE_POLICY
+                or any(audit[k] != receipt[k] for k in
+                       ("track_id", "run_id", "plan_hash", "source_stamp", "settings_hash"))):
+            raise ProtocolError("stereo rescue identity mismatch")
+        candidate = replay_rescue(audit["raw"].encode("utf8"), audit["evidence"])
+        if hashlib.sha256(candidate).hexdigest() != audit["candidate_hash"]:
+            raise ProtocolError("stereo rescue hash mismatch")
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
+        raise ProtocolError("invalid stereo rescue audit") from exc
+
+
 def _verify_normalization(run_dir, receipt):
     link = receipt.get("timestamp_normalization")
     if link is None:
@@ -723,6 +781,7 @@ def _verify_receipt(run_dir, manifest, track_id, stored):
     if not isinstance(receipt.get("warnings"), list) or any(warning not in receipt["warnings"] for warning in native_warnings):
         raise ProtocolError("native ASR receipt warning missing")
     _verify_normalization(run_dir, receipt)
+    _verify_rescue(run_dir, receipt)
     if existing_subtitle and (receipt.get("provenance") is not None or
                               (status == "skipped" and "unverified_legacy" not in receipt["warnings"])):
         raise ProtocolError("existing subtitle receipt claims verification")
