@@ -7,6 +7,7 @@ from PyQt6.QtCore import QAbstractItemModel, QModelIndex, QSortFilterProxyModel,
 from PyQt6.QtGui import QColor, QFont, QIcon, QPixmap, QPainter, QPen
 
 from .run_model import TERMINAL, format_elapsed, status_label
+from .completion_summary import ISSUE_FILTERS
 
 ROLE_NODE = int(Qt.ItemDataRole.UserRole) + 1
 HEADERS = ("作品 / Track", "狀態", "進度", "經過時間")
@@ -267,13 +268,15 @@ class WorkFilterProxyModel(QSortFilterProxyModel):
         self._reset_matches()
 
     def set_status_filter(self, status):
-        if status not in {"all", "pending", "selected", "active", "failed", "finished"}:
+        if status not in {"all", "pending", "selected", "active", "failed", "finished"} | ISSUE_FILTERS:
             raise ValueError("unknown Work status filter")
         self._status = status
         self.invalidateFilter()
 
     def _status_matches(self, work):
         model = self.sourceModel().run_model
+        if self._status in ISSUE_FILTERS:
+            return bool(model.completion and work.id in model.completion.filters[self._status])
         if self._status == "all":
             return True
         if self._status == "selected":
