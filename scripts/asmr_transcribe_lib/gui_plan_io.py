@@ -109,7 +109,7 @@ def _validate(plan):
             import re
             if (track.task.action != "process" or track.verification != "verified"
                     or not isinstance(track.rescue_origin, str)
-                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}", track.rescue_origin)):
+                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:(?:receipt:)?[0-9a-f]{64}", track.rescue_origin)):
                 raise PlanTransportError("invalid rescue checkpoint origin")
         tracks_by_work.setdefault(track.work_id, []).append(track.track_id)
     groups = {}

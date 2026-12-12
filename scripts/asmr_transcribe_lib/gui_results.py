@@ -493,17 +493,27 @@ class RunStore:
         """Recheck the frozen checkpoint and archive independent evidence in this run."""
         origin, _, digest = track.rescue_origin.partition(":")
         prior = safe_ref(self.run_dir.parent, uuid_text(origin))
-        doc = read_json(safe_ref(prior, "asr_checkpoints.json"))
-        cp = doc["checkpoints"][track.track_id]
+        if digest.startswith("receipt:"):
+            doc = read_json(safe_ref(prior, f"receipts/{track.track_id}.json"))
+            if digest != "receipt:" + _digest(doc) or doc["status"] != "transcribed":
+                raise ProtocolError("stereo recovery receipt changed")
+            cp = doc["provenance"]
+            audit = _verify_rescue(prior, doc)
+            ref = doc["stereo_rescue"]["ref"]
+        else:
+            doc = read_json(safe_ref(prior, "asr_checkpoints.json"))
+            cp = doc["checkpoints"][track.track_id]
+            if _digest(cp) != digest:
+                raise ProtocolError("stereo recovery checkpoint changed")
+            audit = _checkpoint_rescue(prior, doc, cp)
+            ref = cp["stereo_rescue"]["ref"]
         proof = asdict(make_provenance(self.plan, track.track_id, track.task.transcribe_srt_path, "transcription"))
-        if (doc["run_id"] != origin or _digest(cp) != digest
+        if (doc["run_id"] != origin
                 or any(cp.get(k) != v for k, v in json.loads(_json_bytes(proof)).items())):
             raise ProtocolError("stereo recovery checkpoint changed")
-        audit = _checkpoint_rescue(prior, doc, cp)
         if not audit:
             raise ProtocolError("missing prior rescue evidence")
         audit.update(run_id=self.run_id, plan_hash=self.plan.plan_hash, origin=track.rescue_origin)
-        ref = cp["stereo_rescue"]["ref"]
         path = safe_ref(self.run_dir, ref)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as stream:
@@ -1050,7 +1060,11 @@ def resume_provenance(run_dir, run_id, plan_hash) -> tuple[Provenance, ...]:
         proof = receipt.get("provenance")
         if proof:
             proof["source_stamp"] = tuple(proof["source_stamp"])
-            proofs.append(Provenance(**proof))
+            if receipt["status"] == "transcribed" and receipt.get("stereo_rescue"):
+                origin = run_id + ":receipt:" + _digest(receipt)
+                proofs.append(RescuedProvenance(**proof, rescue_origin=origin))
+            else:
+                proofs.append(Provenance(**proof))
     proofs.extend(_verified_asr_checkpoints(run_dir, run_id, plan_hash, reconciled))
     return tuple(dict.fromkeys(proofs))
 

@@ -193,7 +193,7 @@ def test_interruption_and_ownership(tmp_path, monkeypatch, action):
         assert not tmp.exists()
 
 
-@pytest.mark.parametrize("action", ["resume", "delete", "alter", "unlink"])
+@pytest.mark.parametrize("action", ["resume", "delete", "alter", "unlink", "receipt"])
 def test_rescue_checkpoint_recovery(tmp_path, monkeypatch, action):
     import io
     from uuid import uuid4
@@ -215,7 +215,8 @@ def test_rescue_checkpoint_recovery(tmp_path, monkeypatch, action):
         store.start()
         return store
 
-    store = start(build_execution_plan(root))
+    mode = "transcribe_only" if action == "receipt" else "full"
+    store = start(build_execution_plan(root, mode=mode))
     token = CancellationToken()
 
     def interrupt(source, target):
@@ -227,15 +228,18 @@ def test_rescue_checkpoint_recovery(tmp_path, monkeypatch, action):
             store.observer(event)
 
     run_plan(store.plan, project_root=tmp_path, transcriber=FakeNative(project_root=tmp_path),
-             translator=interrupt, opencc_converter=None, observer=observe, cancel_token=token,
+             translator=interrupt if mode == "full" else None, opencc_converter=None,
+             observer=observe, cancel_token=token,
              rescue_store=store.record_rescue, intermediate_store=store.intermediate_cleanup.capture)
     tid = store.plan.tracks[0].track_id
     path = store.run_dir / "asr_checkpoints.json"
     doc = read_json(path)
     checkpoint = doc["checkpoints"][tid]
     audit = safe_ref(store.run_dir, checkpoint["stereo_rescue"]["ref"])
-    assert not (store.run_dir / "receipts" / (tid + ".json")).exists()
-    if action != "resume":
+    assert (store.run_dir / "receipts" / (tid + ".json")).exists() == (action == "receipt")
+    if action == "receipt":
+        path.unlink()
+    elif action != "resume":
         if action == "delete":
             audit.unlink()
         elif action == "alter":
@@ -248,7 +252,7 @@ def test_rescue_checkpoint_recovery(tmp_path, monkeypatch, action):
         return
 
     proofs = resume_provenance(store.run_dir, store.run_id, store.plan.plan_hash)
-    resumed = start(build_execution_plan(root, provenance=proofs))
+    resumed = start(build_execution_plan(root, mode=mode, provenance=proofs))
     assert resumed.plan.tracks[0].rescue_origin
 
     def copy(source, target):
@@ -256,7 +260,7 @@ def test_rescue_checkpoint_recovery(tmp_path, monkeypatch, action):
         return target
 
     outcomes = run_plan(resumed.plan, project_root=tmp_path, transcriber=lambda **kw: pytest.fail("ASR"),
-                        translator=copy, opencc_converter=copy, observer=resumed.observer,
+                        translator=copy if mode == "full" else None, opencc_converter=copy, observer=resumed.observer,
                         rescue_store=resumed.record_rescue, intermediate_store=resumed.intermediate_cleanup.capture)
     assert resumed.finish(outcomes)["outcome"] == "completed"
     audit.unlink()
