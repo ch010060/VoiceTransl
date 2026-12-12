@@ -188,18 +188,26 @@ class TitleBar(QWidget):
         super().mouseDoubleClickEvent(event)
 
 
-_SETTINGS_SCHEMA_VERSION = 2
+_SETTINGS_SCHEMA_VERSION = 3
 
 
 def _migrate_saved_settings(saved: dict, version: int) -> tuple[dict, bool]:
     """Upgrade legacy pre-optimization GUI defaults once without overriding explicit v2 choices."""
     migrated = dict(saved)
     changed = version < _SETTINGS_SCHEMA_VERSION
-    if version < _SETTINGS_SCHEMA_VERSION:
+    if version < 2:
         if migrated.get("transcribe_backend") == "xxl":
             migrated["transcribe_backend"] = "native"
         if migrated.get("parallel") == 5:
             migrated["parallel"] = 7
+    if version < 3:
+        from scripts.asmr_transcribe_lib.cli import DEFAULT_TRANSLATE_API, DEFAULT_TRANSLATE_MODEL
+        from scripts.asmr_transcribe_lib.openai_compatible import SAKURA_QWEN3_CHUNK_SIZE, SAKURA_QWEN3_MODEL
+        if (migrated.get("translate_api", DEFAULT_TRANSLATE_API) == DEFAULT_TRANSLATE_API
+                and migrated.get("translate_model") == DEFAULT_TRANSLATE_MODEL):
+            migrated["translate_model"] = SAKURA_QWEN3_MODEL
+            if migrated.get("translate_chunk_size") == 20:
+                migrated["translate_chunk_size"] = SAKURA_QWEN3_CHUNK_SIZE
     return migrated, changed
 
 

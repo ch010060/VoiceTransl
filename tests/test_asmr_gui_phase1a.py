@@ -570,7 +570,7 @@ def test_plan_effective_defaults_match_cli_without_mutable_settings(tmp_path):
     audio(tmp_path, "work/a.wav")
     plan = build_execution_plan(tmp_path)
     assert {key: plan.settings[key] for key in ["parallel", "transcribe_parallel", "transcribe_batch_size", "translate_chunk_size"]} == {
-        "parallel": 7, "transcribe_parallel": 1, "transcribe_batch_size": 12, "translate_chunk_size": 20,
+        "parallel": 7, "transcribe_parallel": 1, "transcribe_batch_size": 12, "translate_chunk_size": 10,
     }
     edited = plan.settings
     edited["parallel"] = 99

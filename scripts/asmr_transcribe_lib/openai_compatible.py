@@ -85,6 +85,8 @@ SAKURA_SYSTEM_PROMPT = (
     "并联系上下文正确使用人称代词，注意不要擅自添加原文中没有的代词，也不要擅自增加或减少换行。"
 )
 SAKURA_USER_PREFIX = "将下面的日文文本翻译成中文："
+SAKURA_QWEN3_MODEL = "sakura-14b-qwen3-v2.0beta1-q4km.gguf"
+SAKURA_QWEN3_CHUNK_SIZE = 10
 
 
 def to_prompt_lines(texts: Sequence[str]) -> list[str]:
@@ -144,10 +146,17 @@ def chat_completion_json_array(
     owns_client = client is None
     active_client = client or httpx.Client(timeout=timeout)
     try:
+        lines = to_prompt_lines(texts)
+        prefix = SAKURA_USER_PREFIX
+        if model == SAKURA_QWEN3_MODEL:
+            # Frame each cue separately and keep previous dialogue out of this request.
+            history = None
+            prefix += "\n"
+            lines = [f"「{line}」" for line in lines]
         messages = [
             {"role": "system", "content": SAKURA_SYSTEM_PROMPT},
             *_bounded_history_messages(history),
-            {"role": "user", "content": SAKURA_USER_PREFIX + "\n".join(to_prompt_lines(texts))},
+            {"role": "user", "content": prefix + "\n".join(lines)},
         ]
         response = active_client.post(
             endpoint_url(base_url, "chat/completions"),
@@ -158,7 +167,7 @@ def chat_completion_json_array(
                 "temperature": 0.1,
                 "top_p": 0.3,
                 "frequency_penalty": frequency_penalty,
-                "max_tokens": max_tokens if max_tokens is not None else estimate_max_tokens(texts),
+                "max_tokens": max_tokens if max_tokens is not None else estimate_max_tokens(lines),
             },
         )
         response.raise_for_status()
@@ -170,7 +179,14 @@ def chat_completion_json_array(
             raise OpenAICompatibleError("unsupported chat/completions response shape") from exc
         if choice.get("finish_reason") == "length":
             raise OpenAICompatibleError("chat/completions output truncated at max_tokens (likely repetition loop)")
-        return parse_translation_content(content, expected_count=len(texts), source_texts=texts)
+        translated = parse_translation_content(content, expected_count=len(texts), source_texts=texts)
+        if model == SAKURA_QWEN3_MODEL:
+            for i, (source, output) in enumerate(zip(texts, translated)):
+                if (output.startswith("「「") and output.endswith("」」")
+                        and output.count("「") == source.count("「") + 1
+                        and output.count("」") == source.count("」") + 1):
+                    translated[i] = output[1:-1]
+        return translated
     except httpx.HTTPError as exc:
         raise OpenAICompatibleError(f"chat/completions request failed: {exc}") from exc
     finally:

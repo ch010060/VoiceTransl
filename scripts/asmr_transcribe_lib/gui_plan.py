@@ -18,6 +18,7 @@ from types import MappingProxyType
 from uuid import UUID, uuid5
 
 from .models import AudioTask
+from .openai_compatible import SAKURA_QWEN3_CHUNK_SIZE, SAKURA_QWEN3_MODEL
 from .planner import (
     discover_audio_tasks, _choose_representative_audio, _group_same_content_tasks,
 )
@@ -364,6 +365,8 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
     parser = build_parser()
     effective = vars(parser.parse_args(["--path", str(root)]))
     effective["transcribe_backend"] = "native"
+    effective["translate_model"] = SAKURA_QWEN3_MODEL
+    effective["translate_chunk_size"] = SAKURA_QWEN3_CHUNK_SIZE
     effective["parallel"] = 7
     effective["keep_intermediate_files"] = False
     actions = {action.dest: action for action in parser._actions}
