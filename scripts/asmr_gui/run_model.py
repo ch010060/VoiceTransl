@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import time
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
+from .completion_summary import summarize
 
 TERMINAL = frozenset({"success", "skipped", "copied", "transcribed", "failed", "cancelled", "not_started"})
 RESOLVED = TERMINAL - {"not_started"}
@@ -74,6 +75,7 @@ class RunModel(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.plan = None
+        self.completion = None
         self.run_id = None
         self.lifecycle = "IDLE"
         self._locked = False
@@ -117,6 +119,7 @@ class RunModel(QObject):
     def load_plan(self, plan):
         self._assert_thread()
         self.plan, self.run_id = plan, None
+        self.completion = None
         self.work_index = {w.work_id: w for w in plan.works} if plan else {}
         self.track_index = {t.track_id: t for t in plan.tracks} if plan else {}
         self.selected_work_ids = ({w for w in plan.selected_work_ids if self.work_index[w].track_ids}
@@ -490,7 +493,12 @@ class RunModel(QObject):
             missing.append(track_id)
         if self._run_started_ms is not None and self._run_ended_ms is None:
             self._run_ended_ms = max((*self._work_end.values(), self._worker_ms))
-        self._notify(missing)
+        self.completion = summarize(self.plan, result)
+        for track_id, notes in self.completion.notes.items():
+            cleanup = [note for note in notes if note.startswith("中間檔清理")]
+            if cleanup:
+                self._merge_warnings(track_id, cleanup)
+        self._notify(set(missing).union(self.completion.targets["issues"]))
 
     def summary(self) -> dict:
         counts = {status: self._counts[status] for status in TERMINAL}

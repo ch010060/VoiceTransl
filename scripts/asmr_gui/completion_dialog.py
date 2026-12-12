@@ -1,0 +1,83 @@
+"""Non-blocking batch result dialog."""
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+
+from .run_model import format_elapsed
+
+
+class CompletionDialog(QDialog):
+    def __init__(self, summary, elapsed, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("批次執行結果")
+        self.setMinimumWidth(490)
+        self.setStyleSheet("""
+            QDialog { background:#111c28; }
+            QLabel { color:#cad9e8; font-size:13px; background:transparent; }
+            QFrame#metrics { background:#203144; border-radius:9px; }
+            QLabel#caption { color:#9fb5ce; font-size:12px; }
+            QLabel#value { color:#f3f7fd; font-size:19px; font-weight:600; }
+            QPushButton { background:#233449; color:white; border:1px solid #47617c;
+                          border-radius:6px; padding:7px 16px; min-width:58px; }
+            QPushButton#primary { background:#2779cd; border-color:#4e9fea; }
+            QPushButton:hover, QPushButton#primary:hover { background:#348ae1; }
+        """)
+        color, background, symbol = {
+            "success": ("#6cdbae", "#193735", "✓"),
+            "warning": ("#ffcb70", "#3a3228", "⚠"),
+            "error": ("#ff8387", "#3b2731", "×"),
+            "stopped": ("#b6c9de", "#29394b", "■"),
+        }[summary.tone]
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(14)
+        header = QHBoxLayout()
+        header.setSpacing(14)
+        icon = QLabel(symbol)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setFixedSize(50, 50)
+        icon.setStyleSheet(f"color:{color}; background:{background};border-radius:25px;font:26px 'Segoe UI Symbol';")
+        header.addWidget(icon)
+        text = QVBoxLayout()
+        heading = QLabel(summary.title)
+        heading.setStyleSheet(f"font-size:18px;font-weight:600;color:{color};")
+        text.addWidget(heading)
+        text.addWidget(QLabel(summary.detail))
+        header.addLayout(text, 1)
+        layout.addLayout(header)
+        panel = QFrame()
+        panel.setObjectName("metrics")
+        metrics = QHBoxLayout(panel)
+        metrics.setContentsMargins(12, 13, 12, 13)
+        for caption, value in (("完成作品", summary.works), ("完成音軌", summary.tracks),
+                               ("總耗時", format_elapsed(elapsed))):
+            column = QVBoxLayout()
+            for name, content in (("caption", caption), ("value", value)):
+                label = QLabel(content)
+                label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                label.setObjectName(name)
+                column.addWidget(label)
+            metrics.addLayout(column, 1)
+        layout.addWidget(panel)
+        for title, content in summary.rows:
+            row = QHBoxLayout()
+            row.addWidget(QLabel(title))
+            label = QLabel(content)
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(label, 1)
+            layout.addLayout(row)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        close = QPushButton("關閉")
+        close.clicked.connect(self.reject)
+        buttons.addWidget(close)
+        self.filter_code = "unfinished" if summary.tone == "stopped" else "issues"
+        if summary.targets[self.filter_code]:
+            primary = QPushButton("查看未完成作品" if summary.tone == "stopped" else "查看問題作品")
+            primary.clicked.connect(self.accept)
+            buttons.addWidget(primary)
+        else:
+            primary = close
+        primary.setObjectName("primary")
+        primary.setDefault(True)
+        layout.addLayout(buttons)

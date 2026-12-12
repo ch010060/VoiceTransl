@@ -18,6 +18,9 @@ from PyQt6.QtWidgets import (
 from scripts.asmr_transcribe_lib.gui_results import read_json, safe_ref
 from scripts.asmr_transcribe_lib.scan_cache import is_within_resolved
 from .delegates import ProgressDelegate
+from .completion_dialog import CompletionDialog
+from .completion_summary import ISSUE_FILTERS
+from time import monotonic
 from .app_icon import application_icon
 from .run_model import format_elapsed
 from .settings import SettingsDialog, default_settings
@@ -335,7 +338,8 @@ class BatchWindow(QMainWindow):
         self.filter_combo = QComboBox()
         self.filter_combo.setMinimumWidth(144)
         for label, code in (("全部作品", "all"), ("待處理", "pending"), ("已選作品", "selected"),
-                            ("執行中", "active"), ("有失敗", "failed"), ("已結束", "finished")):
+                            ("執行中", "active"), ("有失敗", "failed"), ("已結束", "finished"),
+                            ("有問題", "issues"), ("有警告", "warnings"), ("未完成", "unfinished")):
             self.filter_combo.addItem(label, code)
         filters.addWidget(self.filter_combo)
         self.selection_label = QLabel()
@@ -410,6 +414,10 @@ class BatchWindow(QMainWindow):
         self.log_toggle.clicked.connect(self._toggle_logs)
         log_row.addWidget(self.log_toggle)
         log_row.addStretch()
+        self.notify_completion = QCheckBox("批次結束時顯示完成通知")
+        self.notify_completion.setChecked(self.preferences.value("notifications/completed", True, type=bool))
+        self.notify_completion.toggled.connect(lambda checked: self.preferences.setValue("notifications/completed", checked))
+        log_row.addWidget(self.notify_completion)
         self.follow_log = QCheckBox("自動捲動")
         self.follow_log.setChecked(True)
         log_row.addWidget(self.follow_log)
@@ -446,6 +454,10 @@ class BatchWindow(QMainWindow):
         self.execution_label.setObjectName("muted")
         footer_row.addWidget(self.execution_label)
         outer.addWidget(footer)
+        self._batch_started = None
+        self._pending_notice = None
+        controller.completed.connect(self._completed)
+        controller.state_changed.connect(self._batch_state)
         controller.state_changed.connect(self._sync)
         controller.catalog_changed.connect(self._catalog_changed)
         controller.backend_changed.connect(self._backend)
@@ -663,12 +675,57 @@ class BatchWindow(QMainWindow):
         self._backend(self.controller.last_backend)
         self._sync()
 
+    def _batch_state(self, state):
+        if state in {"PREFLIGHT", "SCANNING", "IDLE"}:
+            self._pending_notice = None
+            if self.filter_combo.currentData() in ISSUE_FILTERS:
+                self.filter_combo.setCurrentIndex(0)
+        if state == "PREFLIGHT":
+            self._batch_started = monotonic()
+
+    def _completed(self, result):
+        model = self.controller.run_model
+        if (not self.controller.safe_to_edit or not self.notify_completion.isChecked()
+                or not model.completion or result.get("run_id") != model.run_id):
+            return
+        elapsed = monotonic() - self._batch_started if self._batch_started is not None else model.batch_elapsed()
+        self._pending_notice = (model.completion, elapsed)
+        if self.isMinimized():
+            QApplication.alert(self)
+        else:
+            self._show_notice()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and not self.isMinimized():
+            QTimer.singleShot(0, self._show_notice)
+
+    def _show_notice(self):
+        notice, self._pending_notice = self._pending_notice, None
+        if not notice or not self.controller.safe_to_edit or notice[0] is not self.controller.run_model.completion:
+            return
+        dialog = CompletionDialog(*notice, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.accepted.connect(lambda: self._locate_issues(dialog.filter_code))
+        dialog.open()
+
+    def _locate_issues(self, code):
+        self.search_edit.clear()
+        self.filter_combo.setCurrentIndex(self.filter_combo.findData(code))
+        self._restore_work_expansion()
+        for key in self.controller.run_model.completion.targets[code]:
+            index = self.proxy.mapFromSource(self.tree_model.index_for_id(key))
+            if index.isValid():
+                self.tree.setCurrentIndex(index)
+                self.tree.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
+                break
+
     def _catalog_changed(self):
         self.root_edit.setText(str(self.controller.root or ""))
         self._sync()
 
     def _remember_expansion(self, index, expanded):
-        if self._restoring_expansion or self.search_edit.text().strip():
+        if self._restoring_expansion or self.search_edit.text().strip() or self.filter_combo.currentData() in ISSUE_FILTERS:
             return
         node = index.data(ROLE_NODE)
         if node and node["kind"] == "work":
@@ -696,7 +753,8 @@ class BatchWindow(QMainWindow):
                 reveal = bool(query) and any(
                     query in str(self.tree_model.index(child, 0, source).data()).casefold()
                     for child in range(self.tree_model.rowCount(source)))
-                self.tree.setExpanded(index, node["id"] in self._expanded_work_ids or reveal)
+                self.tree.setExpanded(index, node["id"] in self._expanded_work_ids or reveal
+                                      or self.filter_combo.currentData() in ISSUE_FILTERS)
         finally:
             self._restoring_expansion = previous
 
@@ -991,13 +1049,14 @@ class BatchWindow(QMainWindow):
         previous = self._restoring_expansion
         self._restoring_expansion = True
         try:
-            if not expanded:
+            temporary = self.filter_combo.currentData() in ISSUE_FILTERS
+            if not expanded and not temporary:
                 self._expanded_work_ids.clear()
             for row in range(self.proxy.rowCount()):
                 index = self.proxy.index(row, 0)
                 node = index.data(ROLE_NODE)
                 self.tree.setExpanded(index, expanded)
-                if expanded and node and node["kind"] == "work":
+                if expanded and not temporary and node and node["kind"] == "work":
                     self._expanded_work_ids.add(node["id"])
         finally:
             self._restoring_expansion = previous
@@ -1039,18 +1098,24 @@ class BatchWindow(QMainWindow):
                 lines.append(f"失敗階段：{detail['stage']}")
             if detail.get("reason"):
                 lines.append(f"說明：{detail['reason']}")
-        else:
+        elif state.status == "failed":
             lines.append(f"錯誤代碼：{state.reason or 'TRACK_EXECUTION_FAILED'}")
             if state.stage:
                 lines.append(f"失敗階段：{state.stage}")
+        elif state.status in {"not_started", "cancelled", "interrupted"}:
+            lines.append("說明：" + ("依賴音軌未完成" if state.reason == "dependency_failed" else "批次中斷或停止"))
+        completion = self.controller.run_model.completion
+        if completion:
+            lines.extend(note for note in completion.notes.get(track.track_id, ()) if note not in state.warnings)
         if state.warnings:
             lines.append("警告：" + ", ".join(state.warnings))
         return "\n".join(lines)
 
     def _show_track_failure_summary(self, track, state):
         summary = self._format_track_failure_summary(track, state)
-        self._append_log("[失敗摘要] " + summary.replace("\n", " | "))
-        QMessageBox.information(self, "音軌失敗摘要", summary)
+        title = "失敗摘要" if state.status == "failed" else "問題摘要"
+        self._append_log(f"[{title}] " + summary.replace("\n", " | "))
+        QMessageBox.information(self, "音軌" + title, summary)
 
     def _build_tree_context_menu(self, index) -> QMenu | None:
         if not index.isValid():
@@ -1091,9 +1156,11 @@ class BatchWindow(QMainWindow):
             menu.addAction("複製音檔路徑").triggered.connect(
                 lambda _checked=False, s=str(track.task.audio_path): self._copy_text(s)
             )
-            if state is not None and state.status == "failed":
+            completion = self.controller.run_model.completion
+            if state is not None and (state.status in {"failed", "cancelled", "interrupted", "not_started"}
+                                      or state.warnings or completion and track.track_id in completion.notes):
                 menu.addSeparator()
-                menu.addAction("檢視失敗摘要").triggered.connect(
+                menu.addAction("檢視失敗摘要" if state.status == "failed" else "檢視問題摘要").triggered.connect(
                     lambda _checked=False, t=track, st=state: self._show_track_failure_summary(t, st)
                 )
                 error_path = self._track_error_path(track.track_id)
