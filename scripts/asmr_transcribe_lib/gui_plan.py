@@ -150,6 +150,7 @@ class PlannedTrack:
     representative_track_id: str | None = None
     verification: str = "fresh"
     shared_output_owner: str | None = None
+    rescue_origin: str | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,11 @@ class Provenance:
     output_key: str
     output_hash: str
     output_type: str
+
+
+@dataclass(frozen=True)
+class RescuedProvenance(Provenance):
+    rescue_origin: str
 
 
 @dataclass(frozen=True)
@@ -474,7 +480,12 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
     issues = [issue for issue in _namespace_issues(tracks, tuple(groups), mode) if selected_ids.intersection(issue.track_ids)]
     if not planned_ids:
         issues.append(PlanIssue("EMPTY_EXECUTION_PLAN", (), detail="no selected planned Tracks"))
-    proof = frozenset(provenance)
+    # Discovery returns newest first. Prefer that checkpoint across repeated interruptions.
+    provenance = tuple(provenance)
+    rescues = {Provenance(p.track_id, p.source_stamp, p.settings_hash, p.output_key,
+                          p.output_hash, p.output_type): p.rescue_origin
+               for p in reversed(provenance) if isinstance(p, RescuedProvenance)}
+    proof = frozenset(provenance).union(rescues)
     by_id = {t.track_id: t for t in tracks}
     verified_tracks = []
     for track in tracks:
@@ -508,6 +519,10 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
                         issues.append(PlanIssue("UNVERIFIED_LEGACY", (track.track_id,), (path,), "no matching completed-stage provenance"))
                     elif exists:
                         verification = "verified"
+                        if role == "transcription" and rescues:
+                            identity = Provenance(track.track_id, track.source_stamp, settings_hash,
+                                                  path_key(path), file_stamp(path)[-1], role)
+                            track = replace(track, rescue_origin=rescues.get(identity))
                     tmp = path.with_name(path.name + ".tmp")
                     if path_exists(tmp):
                         issues.append(PlanIssue("UNVERIFIED_LEGACY", (track.track_id,), (tmp,), "uncommitted temporary output"))
@@ -545,6 +560,8 @@ def build_execution_plan(root: Path | str, *, mode: str = "full",
     inventory_hash = _hash([(t.track_id, t.source_stamp) for t in selected_tracks])
     plan_hash = _hash({"settings": effective, "selected": selected, "excluded": excluded,
                        "tracks": [(t.track_id, t.task.action, t.dependencies, t.verification) for t in tracks],
+                       **({"rescue_origins": [(t.track_id, t.rescue_origin) for t in tracks if t.rescue_origin]}
+                          if any(t.rescue_origin for t in tracks) else {}),
                        **({"shared_output_owners": [(t.track_id, t.shared_output_owner) for t in tracks if t.shared_output_owner]}
                           if any(t.shared_output_owner for t in tracks) else {}),
                        **({"existing_subtitles": [(t.track_id, path_key(t.task.existing_subtitle_path))

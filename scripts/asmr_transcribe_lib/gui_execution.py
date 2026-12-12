@@ -447,6 +447,8 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                     return finish("copied", "shared_representative_output", target)
             elif task.transcribe_srt_path.exists():
                 emit(PipelineEvent("asr_reused", track.track_id, reason="matching_provenance"))
+                if track.rescue_origin:
+                    quality_warnings.append(RESCUE_WARNING)
             def checked_translator(source, target):
                 token.checkpoint()
                 report_lock = threading.Lock()

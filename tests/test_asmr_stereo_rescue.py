@@ -191,3 +191,75 @@ def test_interruption_and_ownership(tmp_path, monkeypatch, action):
         assert tmp.read_bytes() == b"external tmp"
     else:
         assert not tmp.exists()
+
+
+@pytest.mark.parametrize("action", ["resume", "delete", "alter", "unlink"])
+def test_rescue_checkpoint_recovery(tmp_path, monkeypatch, action):
+    import io
+    from uuid import uuid4
+    from scripts.asmr_transcribe_lib.gui_plan import build_execution_plan
+    from scripts.asmr_transcribe_lib.gui_plan_io import save_plan, load_plan
+    from scripts.asmr_transcribe_lib.gui_results import RunStore
+
+    root = tmp_path / "library"
+    root.mkdir()
+    (root / "voice.wav").write_bytes(b"audio")
+    monkeypatch.setattr(sr, "_decode", lambda *args: votes())
+
+    def start(plan):
+        run_id = str(uuid4())
+        directory = tmp_path / "runs" / run_id
+        path = directory / "plan.json"
+        frozen = load_plan(path, save_plan(plan, path))
+        store = RunStore(directory, run_id, frozen, io.StringIO(), ownership_check=lambda: None)
+        store.start()
+        return store
+
+    store = start(build_execution_plan(root))
+    token = CancellationToken()
+
+    def interrupt(source, target):
+        token.cancel()
+        token.checkpoint()
+
+    def observe(event):
+        if event.status != "cancelled":
+            store.observer(event)
+
+    run_plan(store.plan, project_root=tmp_path, transcriber=FakeNative(project_root=tmp_path),
+             translator=interrupt, opencc_converter=None, observer=observe, cancel_token=token,
+             rescue_store=store.record_rescue, intermediate_store=store.intermediate_cleanup.capture)
+    tid = store.plan.tracks[0].track_id
+    path = store.run_dir / "asr_checkpoints.json"
+    doc = read_json(path)
+    checkpoint = doc["checkpoints"][tid]
+    audit = safe_ref(store.run_dir, checkpoint["stereo_rescue"]["ref"])
+    assert not (store.run_dir / "receipts" / (tid + ".json")).exists()
+    if action != "resume":
+        if action == "delete":
+            audit.unlink()
+        elif action == "alter":
+            atomic_json(audit, dict(read_json(audit), raw="changed"))
+        else:
+            del checkpoint["stereo_rescue"]
+            atomic_json(path, doc)
+        with pytest.raises(ProtocolError):
+            resume_provenance(store.run_dir, store.run_id, store.plan.plan_hash)
+        return
+
+    proofs = resume_provenance(store.run_dir, store.run_id, store.plan.plan_hash)
+    resumed = start(build_execution_plan(root, provenance=proofs))
+    assert resumed.plan.tracks[0].rescue_origin
+
+    def copy(source, target):
+        target.write_bytes(source.read_bytes())
+        return target
+
+    outcomes = run_plan(resumed.plan, project_root=tmp_path, transcriber=lambda **kw: pytest.fail("ASR"),
+                        translator=copy, opencc_converter=copy, observer=resumed.observer,
+                        rescue_store=resumed.record_rescue, intermediate_store=resumed.intermediate_cleanup.capture)
+    assert resumed.finish(outcomes)["outcome"] == "completed"
+    audit.unlink()
+    receipt = read_json(resumed.run_dir / "receipts" / (tid + ".json"))
+    assert sr.WARNING in receipt["warnings"]
+    assert reconcile_run(resumed.run_dir, resumed.run_id, resumed.plan.plan_hash)["complete"]

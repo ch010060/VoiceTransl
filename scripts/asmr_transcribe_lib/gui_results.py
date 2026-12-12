@@ -13,7 +13,8 @@ import time
 from uuid import uuid4
 
 from .gui_cleanup import IntermediateCleanup, ROLES, WARNING as CLEANUP_WARNING
-from .gui_plan import file_stamp, is_existing_subtitle_skip, make_provenance, path_key, validate_srt, Provenance
+from .gui_plan import (file_stamp, is_existing_subtitle_skip, make_provenance, path_key,
+                       validate_srt, Provenance, RescuedProvenance)
 from .gui_protocol import (JSONLDecoder, ProtocolError, ReconciliationRequired,
                            TERMINAL, VERSION, check_version, uuid_text, validate_event)
 from .gui_errors import ERROR_REASONS, curate_failure
@@ -488,6 +489,29 @@ class RunStore:
         self.state["tracks"][track.track_id].update(receipt_ref=ref, receipt_hash=_digest(receipt))
         return ref, receipt
 
+    def _adopt_rescue(self, track):
+        """Recheck the frozen checkpoint and archive independent evidence in this run."""
+        origin, _, digest = track.rescue_origin.partition(":")
+        prior = safe_ref(self.run_dir.parent, uuid_text(origin))
+        doc = read_json(safe_ref(prior, "asr_checkpoints.json"))
+        cp = doc["checkpoints"][track.track_id]
+        proof = asdict(make_provenance(self.plan, track.track_id, track.task.transcribe_srt_path, "transcription"))
+        if (doc["run_id"] != origin or _digest(cp) != digest
+                or any(cp.get(k) != v for k, v in json.loads(_json_bytes(proof)).items())):
+            raise ProtocolError("stereo recovery checkpoint changed")
+        audit = _checkpoint_rescue(prior, doc, cp)
+        if not audit:
+            raise ProtocolError("missing prior rescue evidence")
+        audit.update(run_id=self.run_id, plan_hash=self.plan.plan_hash, origin=track.rescue_origin)
+        ref = cp["stereo_rescue"]["ref"]
+        path = safe_ref(self.run_dir, ref)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as stream:
+            stream.write(_json_bytes(audit))
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.rescues[track.track_id] = {"ref": ref, "hash": _digest(audit)}
+
     def _record_asr_checkpoint(self, track) -> None:
         if (track.track_id not in self.identities
                 or track.task.action != "process"
@@ -499,6 +523,8 @@ class RunStore:
             return
         proof = asdict(make_provenance(self.plan, track.track_id, output, "transcription"))
         proof["source_stamp"] = list(proof["source_stamp"])
+        if track.track_id in self.rescues:
+            proof["stereo_rescue"] = self.rescues[track.track_id]
         if self._asr_checkpoints.get(track.track_id) == proof:
             return
         self._asr_checkpoints[track.track_id] = proof
@@ -516,6 +542,9 @@ class RunStore:
                 raise ProtocolError("event outside frozen plan")
             name, stage, status = event.event, event.stage, event.status
             if name == "asr_reused":
+                if track.rescue_origin:
+                    self._adopt_rescue(track)
+                    self._record_asr_checkpoint(track)
                 self.reused_tracks.add(track.track_id)
                 return
             if name == "asr_completed":
@@ -701,6 +730,7 @@ def _verify_rescue(run_dir, receipt):
         candidate = replay_rescue(audit["raw"].encode("utf8"), audit["evidence"])
         if hashlib.sha256(candidate).hexdigest() != audit["candidate_hash"]:
             raise ProtocolError("stereo rescue hash mismatch")
+        return audit
     except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
         raise ProtocolError("invalid stereo rescue audit") from exc
 
@@ -942,6 +972,16 @@ def reconcile_run(run_dir, run_id, plan_hash, exit_code=None, *, verify_journal=
             "exit_code": exit_code if exit_code is not None else (result or {}).get("exit_code")}
 
 
+def _checkpoint_rescue(run_dir, doc, cp):
+    link = cp.get("stereo_rescue")
+    if not link:
+        if "stereo_rescue" in cp or safe_ref(run_dir, f"logs/stereo-rescue/{cp['track_id']}.json").exists():
+            raise ProtocolError("missing stereo rescue checkpoint link")
+        return None
+    return _verify_rescue(run_dir, {**cp, "run_id": doc["run_id"], "plan_hash": doc["plan_hash"],
+                                    "warnings": [RESCUE_WARNING], "status": "transcribed"})
+
+
 def _verified_asr_checkpoints(run_dir: Path, run_id: str, plan_hash: str,
                               reconciled: dict) -> list[Provenance]:
     cp_path = safe_ref(run_dir, "asr_checkpoints.json")
@@ -987,13 +1027,16 @@ def _verified_asr_checkpoints(run_dir: Path, run_id: str, plan_hash: str,
                 continue
         except (OSError, ValueError):
             continue
-        proofs.append(Provenance(
+        audit = _checkpoint_rescue(run_dir, cp_doc, cp)
+        kind = RescuedProvenance if audit else Provenance
+        proofs.append(kind(
             track_id=track_id,
             source_stamp=tuple(cp["source_stamp"]),
             settings_hash=cp["settings_hash"],
             output_key=cp["output_key"],
             output_hash=cp["output_hash"],
             output_type="transcription",
+            **({"rescue_origin": run_id + ":" + _digest(cp)} if audit else {}),
         ))
     return proofs
 
