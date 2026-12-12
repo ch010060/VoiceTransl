@@ -1,6 +1,7 @@
 """Phase 1A opt-in safe-plan entry point; scheduling remains in pipeline.run_tasks."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 import inspect
@@ -21,6 +22,7 @@ from .runtime import CancellationToken, ObserverError, PipelineCancelled, Pipeli
 from .gui_errors import ExecutionFailure, failure_record, srt_failure
 from .srt_normalization import normalize_srt_bytes, TimestampOrderError, WARNING_CODE, FALLBACK_WARNING_CODE
 from .work_prompt import build_work_initial_prompt
+from .srt_utils import parse_srt_file
 
 
 _BYTES_PER_SECOND_BY_EXT = {
@@ -229,6 +231,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
         asr_acquired = False
         receipts = []
         timestamp_warnings = []
+        quality_warnings = []
         normalized_stamp = None
         stage = None
         expected_inventory = dict(plan.inventory)
@@ -249,7 +252,7 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                     unchanged(path)
 
         def finish(status, reason, output=None, warnings=(), failure=None):
-            warnings = tuple(dict.fromkeys((*warnings, *timestamp_warnings)))
+            warnings = tuple(dict.fromkeys((*warnings, *timestamp_warnings, *quality_warnings)))
             if failure is None and status in {"not_started", "cancelled"}:
                 code = {"dependency_failed": "DEPENDENCY_FAILED", "source_changed": "SOURCE_CHANGED",
                         "run_cancelled": "CANCELLATION_REQUESTED"}.get(reason, "RUN_ABORTED")
@@ -358,6 +361,13 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
                     timestamp_warnings.append(WARNING_CODE)
                     if changes[0].get("fallback"):
                         timestamp_warnings.append(FALLBACK_WARNING_CODE)
+                # Repetition is common in ASMR. Flag only sustained dominance for
+                # listening review, without modifying text or skipping translation.
+                counts = Counter(" ".join(block.text).strip() for block in parse_srt_file(Path(result)))
+                counts.pop("", None)
+                total = sum(counts.values())
+                if total >= 20 and max(counts.values()) * 2 >= total:
+                    quality_warnings.append("ASR_HIGH_REPETITION")
                 emit(PipelineEvent("asr_completed", track.track_id, "asr", "running"))
                 return result
             finally:
@@ -490,9 +500,10 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
             return finish("cancelled" if started else "not_started", token.reason)
         except TimestampOrderError as exc:
             error = srt_failure(exc, task.transcribe_srt_path)
-            failure = failure_record("SRT_TIMESTAMP_ORDER_INVALID", stage,
+            failure = failure_record(error.code, stage,
                                      exception_type=error.exception_type, details=error.details)
-            return finish("failed", str(exc), failure=failure)
+            reason = str(exc) if error.code == "SRT_TIMESTAMP_ORDER_INVALID" else error.code
+            return finish("failed", reason, failure=failure)
         except Exception as exc:
             code = exc.code if isinstance(exc, ExecutionFailure) else (
                 "SRT_VALIDATION_FAILED" if isinstance(exc, ValueError) and stage in {"translation", "opencc", "traditional_correction"} else

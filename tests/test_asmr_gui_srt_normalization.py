@@ -135,10 +135,29 @@ def test_policy_failure_codes_and_no_translation(tmp_path, raw, category):
     assert results[0].status == "failed" and calls == {"asr": 1}
     assert plan.tracks[0].task.transcribe_srt_path.read_bytes() == raw
     rec = receipt(store, plan.tracks[0])
-    assert rec["error_code"] == "SRT_TIMESTAMP_ORDER_INVALID" and rec["timestamp_error"] == category
+    expected = {"empty": "ASR_EMPTY_TRANSCRIPT", "format": "SRT_FORMAT_INVALID"}.get(
+        category, "SRT_TIMESTAMP_ORDER_INVALID")
+    assert rec["error_code"] == expected
+    assert rec["error"]["details"]["normalization_rejection"] == category
+    if expected == "SRT_TIMESTAMP_ORDER_INVALID":
+        assert rec["timestamp_error"] == category
+    else:
+        assert "timestamp_error" not in rec
     assert rec["provenance"] is None and not rec["warnings"]
     error = next(e for e in JSONLDecoder(store.run_id).feed(stream.getvalue().encode()) if e["event"] == "track_failed")
-    assert error["payload"]["error"]["code"] == "SRT_TIMESTAMP_ORDER_INVALID"
+    assert error["payload"]["error"]["code"] == expected
+
+
+@pytest.mark.parametrize("total,repeated,warn", [(19, 19, False), (20, 9, False), (20, 10, True), (66, 36, True)])
+def test_repetition_only_warns_without_changing_asr(tmp_path, total, repeated, warn):
+    plan, store, _ = setup(tmp_path, "transcribe_only")
+    raw = "".join(f"{i+1}\n00:{i//60:02}:{i%60:02},000 --> 00:{i//60:02}:{i%60:02},500\n"
+                  f"{'repeat' if i < repeated else i}\n\n" for i in range(total)).encode()
+    results, _ = execute(plan, store, raw=raw)
+    assert results[0].status == "transcribed"
+    assert results[0].output_path.read_bytes() == raw
+    assert ("ASR_HIGH_REPETITION" in receipt(store, plan.tracks[0])["warnings"]) is warn
+    assert reconcile_run(store.run_dir, store.run_id, plan.plan_hash)["complete"]
 
 
 @pytest.mark.parametrize("code", [0, 7, None])
@@ -322,7 +341,9 @@ def test_no_trusted_store_refuses_repair(tmp_path):
                        opencc_converter=lambda *_: None, observer=store.observer)
     store.finish(results)
     assert results[0].status == "failed"
-    assert receipt(store, plan.tracks[0])["timestamp_error"] == "audit_store_required"
+    record = receipt(store, plan.tracks[0])
+    assert record["error_code"] == "SRT_VALIDATION_FAILED"
+    assert record["error"]["details"]["normalization_rejection"] == "audit_store_required"
     assert plan.tracks[0].task.transcribe_srt_path.read_bytes() == RAW
 
 
