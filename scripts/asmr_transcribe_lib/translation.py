@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import threading
@@ -12,6 +12,7 @@ from .openai_compatible import (
     DEFAULT_FREQUENCY_PENALTY,
     DEFAULT_HISTORY_MAX_LINES,
     OpenAICompatibleError,
+    SAKURA_QWEN3_MODEL,
     chat_completion_json_array,
 )
 from .srt_utils import parse_srt_file, replace_block_text, validate_same_timing, write_srt_file
@@ -95,6 +96,7 @@ class SharedTranslationPool:
         self._lock = threading.Lock()
         self._active_files = 0
         self._active_workers = 0
+        self.executor = ThreadPoolExecutor(max_workers=self.max_slots, thread_name_prefix="asmr-qwen3")
 
     @contextmanager
     def enter_file(self):
@@ -131,6 +133,7 @@ class SharedTranslationPool:
             self._active_workers -= 1
 
     def close(self) -> None:
+        self.executor.shutdown(wait=True)
         if self._owns_client:
             self.client.close()
 
@@ -231,9 +234,39 @@ def translate_srt_to_simplified(
                 translation_pool.release_worker()
 
     try:
-        if chunks:
-            if progress_callback is not None:
-                progress_callback(0, total_chunks)
+        if chunks and progress_callback is not None:
+            progress_callback(0, total_chunks)
+        if chunks and translation_pool is not None and model == SAKURA_QWEN3_MODEL:
+            # Qwen3 prompts omit history. Start long chunks first, with at most
+            # one window per file so later tracks can also use the shared pool.
+            queue = iter(sorted(chunks, key=lambda chunk: -sum(map(len, chunk))))
+            pending: dict[Future[list[str]], list[str]] = {}
+            try:
+                while True:
+                    while len(pending) < translation_pool.max_slots:
+                        chunk = next(queue, None)
+                        if chunk is None:
+                            break
+                        future = translation_pool.executor.submit(
+                            _translate_chunk_resilient, chunk, base_url=base_url, model=model,
+                            client=active_client, max_retries=max_retries, context_lines=0,
+                            semaphore=semaphore, gpu_gate=gpu_gate,
+                        )
+                        pending[future] = chunk
+                    if not pending:
+                        break
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        all_pairs.append((pending.pop(future), future.result()))
+                        if progress_callback is not None:
+                            progress_callback(len(all_pairs), total_chunks)
+            finally:
+                for future in pending:
+                    future.cancel()
+                running = [future for future in pending if not future.cancelled()]
+                if running:
+                    wait(running)
+        elif chunks:
             pool_ctx = translation_pool.enter_file() if translation_pool is not None else nullcontext()
             with pool_ctx:
                 first_exc: Exception | None = None
