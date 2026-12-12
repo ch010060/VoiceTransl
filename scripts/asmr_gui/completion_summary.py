@@ -56,7 +56,9 @@ def summarize(plan, result):
             items.append("字幕時間軸已修復")
         if "ASR_HIGH_REPETITION" in flags:
             items.append("轉錄內容高度重複")
-        if flags - {WARNING_CODE, FALLBACK_WARNING_CODE, "ASR_HIGH_REPETITION"}:
+        if "ASR_STEREO_RESCUED" in flags:
+            items.append("已用左右聲道局部重辨識修復字幕")
+        if flags - {WARNING_CODE, FALLBACK_WARNING_CODE, "ASR_HIGH_REPETITION", "ASR_STEREO_RESCUED"}:
             items.append("其他字幕警告")
         warnings.update(items)
         state = result.get("intermediate_cleanup", {}).get(key, {}).get("status")

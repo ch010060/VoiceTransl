@@ -33,6 +33,8 @@ def _json_value(value):
 
 
 def _record(cls, value):
+    if cls is PlannedTrack and isinstance(value, dict):
+        value = {"rescue_origin": None, **value}
     # Older v1 plans have no non-representative shared-output readers.
     if cls is PlannedTrack and isinstance(value, dict) and "shared_output_owner" not in value:
         value = {**value, "shared_output_owner": None}
@@ -64,6 +66,8 @@ def _plan_hash(plan):
         "settings": plan.settings, "selected": plan.selected_work_ids,
         "excluded": plan.excluded_track_ids,
         "tracks": [(t.track_id, t.task.action, t.dependencies, t.verification) for t in plan.tracks],
+        **({"rescue_origins": [(t.track_id, t.rescue_origin) for t in plan.tracks if t.rescue_origin]}
+           if any(t.rescue_origin for t in plan.tracks) else {}),
         **({"shared_output_owners": [(t.track_id, t.shared_output_owner) for t in plan.tracks if t.shared_output_owner]}
            if any(t.shared_output_owner for t in plan.tracks) else {}),
         **({"existing_subtitles": [(t.track_id, path_key(t.task.existing_subtitle_path))
@@ -101,6 +105,12 @@ def _validate(plan):
         raise PlanTransportError("invalid selection")
     tracks_by_work: dict[str, list[str]] = {}
     for track in plan.tracks:
+        if track.rescue_origin is not None:
+            import re
+            if (track.task.action != "process" or track.verification != "verified"
+                    or not isinstance(track.rescue_origin, str)
+                    or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:(?:receipt:)?[0-9a-f]{64}", track.rescue_origin)):
+                raise PlanTransportError("invalid rescue checkpoint origin")
         tracks_by_work.setdefault(track.work_id, []).append(track.track_id)
     groups = {}
     for work in plan.works:
