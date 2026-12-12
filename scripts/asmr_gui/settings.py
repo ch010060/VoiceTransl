@@ -1,6 +1,8 @@
 """Transactional settings draft using the legacy parser as its defaults source."""
 from __future__ import annotations
 
+from scripts.asmr_transcribe_lib.openai_compatible import SAKURA_QWEN3_CHUNK_SIZE, SAKURA_QWEN3_MODEL
+
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel,
     QLineEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
@@ -14,6 +16,8 @@ def default_settings(root=".") -> dict:
     values = vars(build_parser().parse_args(["--path", str(root)]))
     return {**{key: value for key, value in values.items() if key not in _EXCLUDED},
             "transcribe_backend": "native",
+            "translate_model": SAKURA_QWEN3_MODEL,
+            "translate_chunk_size": SAKURA_QWEN3_CHUNK_SIZE,
             "parallel": 7,
             "keep_intermediate_files": False}
 
