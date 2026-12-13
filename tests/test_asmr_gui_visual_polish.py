@@ -151,6 +151,11 @@ def test_log_classification_filter_counters_and_clear(app, tmp_path, monkeypatch
     assert _classify_log_level("[19:00:02] 警告：觸發救援") == "warn"
     assert _classify_log_level("[19:00:03] 已完成 01.wav") == "success"
     assert _classify_log_level("[19:00:04] 掃描開始") == "info"
+    # Zero-failure work & batch summaries must NOT be misclassified as errors
+    assert _classify_log_level("[19:00:05] [RJ001] 作品結算 · 成功 2／僅轉錄 0／複製 0／略過 1／失敗 0／停止 0／未執行 0") == "success"
+    assert _classify_log_level("[19:00:05] 批次結束：執行完成 · 成功 0／僅轉錄 0／複製 0／略過 3／失敗 0／停止 0／未執行 0") == "success"
+    assert _classify_log_level("[19:00:05] [RJ001] 作品結算（未完整完成） · 成功 1／失敗 0／停止 1／未執行 0") == "warn"
+    assert _classify_log_level("[19:00:05] [RJ001] 作品結算（含失敗） · 成功 1／失敗 1／停止 0／未執行 0") == "error"
 
     ctrl = Controller(state_root=tmp_path / "state", project_root=tmp_path)
     win = BatchWindow(ctrl)

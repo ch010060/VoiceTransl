@@ -156,22 +156,27 @@ class _HealthChip(QWidget):
 
 
 _LOG_TS_RE = re.compile(r"^\[[^\]]+\]")
+_ZERO_COUNT_RE = re.compile(r"(?:失敗|錯誤|警告|停止|未執行|成功)\s*[:：]?\s*0(?!\d)")
 _LOG_ERROR_TOKENS = (
     "[失敗摘要]", "錯誤代碼", "失敗", "錯誤", "ERROR", "FAILED",
     "CLEANUP_FAILED", "PLAN_REJECTED", "OUTPUT_NAMESPACE_COLLISION", "UNREACHABLE",
 )
 _LOG_WARN_TOKENS = (
-    "警告", "⚠", "重試", "[問題摘要]", "問題摘要", "中斷", "WARNING", "不存在", "無效",
+    "警告", "⚠", "重試", "[問題摘要]", "問題摘要", "中斷", "未完整", "WARNING", "不存在", "無效",
 )
-_LOG_SUCCESS_TOKENS = ("已完成", "全部完成", "本次批次已結束", "✓", "成功")
+_LOG_SUCCESS_TOKENS = (
+    "已完成", "完成翻譯", "完成轉錄", "複製完成", "共用字幕完成", "執行完成", "全部完成", "本次批次已結束", "✓", "成功",
+)
 
 
 def _classify_log_level(text: str) -> str:
-    if any(token in text for token in _LOG_ERROR_TOKENS):
+    # Strip zero-count summary clauses (e.g. "失敗 0" / "成功 0") so clean summaries are never misclassified.
+    cleaned = _ZERO_COUNT_RE.sub("", text)
+    if any(token in cleaned for token in _LOG_ERROR_TOKENS):
         return "error"
-    if any(token in text for token in _LOG_WARN_TOKENS):
+    if any(token in cleaned for token in _LOG_WARN_TOKENS):
         return "warn"
-    if any(token in text for token in _LOG_SUCCESS_TOKENS):
+    if any(token in cleaned for token in _LOG_SUCCESS_TOKENS):
         return "success"
     return "info"
 
