@@ -472,8 +472,8 @@ def test_stage1_screen_drop_and_tamper_verification():
     credit = "ご視聴ありがとうございました。"
     raw = transcript(credit, count=1)
 
-    # Valid Stage-1 non-speech screen (reproduced credit or Whisper silence nsp>=0.6 & avg_lp<-1.0) drops cleanly.
-    screen_nonspeech = [[credit, 0.85, -0.35, 0.86], ["うっ", 0.65, -1.25, 0.43]]
+    # Valid Stage-1 non-speech screen (reproduced credit, Whisper silence, or pure repeat loop) drops cleanly.
+    screen_nonspeech = [[credit, 0.85, -0.35, 0.86], ["う" * 32, 0.65, -0.25, 6.86]]
     ev = [{"first": 2, "action": "drop", "side": None, "screen": screen_nonspeech}]
     candidate = sr.replay_rescue(raw, ev)
     kept = parse_srt(candidate.decode("utf8"))
@@ -487,10 +487,18 @@ def test_stage1_screen_drop_and_tamper_verification():
     screen_high_nsp_speech = [["窓を開けて。", 0.61, -0.35, 0.8], ["", 0.99, -5.0, 0.0]]
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_high_nsp_speech}])
-    # Mixed screen containing clean dialogue alongside the hallucination MUST escalate, never drop.
+    # Mixed screen containing clean dialogue alongside the hallucination MUST escalate, never drop,
+    # even when repeated hallucinations push compression ratio above 2.4 or fuzzy-match a prompt leak.
     screen_mixed = [[f"窓を開けて。{credit}", 0.01, -0.2, 0.95], ["", 0.99, -5.0, 0.0]]
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_mixed}])
+    screen_high_cr_mixed = [[f"窓を開けて。{credit * 4}", 0.01, -0.2, 2.91], ["", 0.99, -5.0, 0.0]]
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_high_cr_mixed}])
+    prompt_sentence = DEFAULT_ASMR_INITIAL_PROMPT.split("。")[0] + "。"
+    screen_short_dialogue_plus_prompt = [[f"待って。{prompt_sentence}", 0.01, -0.2, 0.9], ["", 0.99, -5.0, 0.0]]
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_short_dialogue_plus_prompt}])
 
     # Padded reproduction outside the target interval AND mixed in-target dialogue+hallucination
     # must NOT suppress protection for recovered dialogue.
@@ -509,6 +517,13 @@ def test_stage1_screen_drop_and_tamper_verification():
     assert not sr._can_drop(mixed_in_target, single_span, sr._key(credit), DEFAULT_ASMR_INITIAL_PROMPT)
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "trials": mixed_in_target}])
+    short_dialogue_plus_prompt = [
+        [[], [], [], []],
+        [[[5.1, 5.6, "待って。", 0.95], [5.7, 6.8, prompt_sentence, 0.2]] for _ in range(4)],
+    ]
+    assert not sr._can_drop(short_dialogue_plus_prompt, single_span, sr._key(credit), DEFAULT_ASMR_INITIAL_PROMPT)
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "trials": short_dialogue_plus_prompt}])
 
     # Non-finite values (NaN / Inf) or positive avg_logprob in screen must be rejected.
     with pytest.raises(ValueError):

@@ -23,7 +23,6 @@ _SCREEN_MAX_TOKENS = 64
 _SCREEN_BATCH_SIZE = 12
 _SCREEN_NSP_THRESHOLD = 0.6
 _SCREEN_LOGPROB_THRESHOLD = -1.0
-_SCREEN_CR_THRESHOLD = 2.4
 _KANA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
 _CREDIT_RE = re.compile(
     r"^(?:(?:最後|本日|今回)(?:まで|も))?ご視聴(?:本当に|誠に)?ありがとうございまし?た$"
@@ -36,7 +35,7 @@ _HALLUC_SPAN_RE = re.compile(
     r"(?:(?:最後|本日|今回)(?:まで|も))?ご視聴(?:本当に|誠に)?ありがとうございまし?た"
     r"|ちゃんねる登録(?:と高評価)?を?(?:よろしく)?お願いします"
     r"|おやすみ(?:なさい)?|お疲れ(?:様(?:でした)?)?|ありがとうございまし?た"
-    r"|ご視聴|(.{1,6})\1{2,}"
+    r"|ご視聴|(.{1,16}?)\1{2,}"
 )
 
 
@@ -160,13 +159,11 @@ def _valid_screen_entry(entry):
 
 
 def _hallucination_mask(key, original, prompt_key):
-    """Return boolean mask marking characters in `key` that belong to known hallucinations/loops."""
+    """Return boolean mask marking only exact hallucination/prompt/repetition spans in `key`."""
     n = len(key)
     mask = [False] * n
     if not n:
         return mask
-    if _is_prompt_leak(key, prompt_key) or _is_credit(key):
-        return [True] * n
     if len(original) >= 4:
         pos = key.find(original)
         while pos != -1:
@@ -189,12 +186,11 @@ def _residual_non_hallucination(key, original, prompt_key):
 
 
 def _screen_is_nonspeech(entry, original, prompt_key):
-    text, nsp, avg_lp, cr = entry
+    text, nsp, avg_lp, _cr = entry
     k = _key(text)
     # Match Whisper's native silence gate (no_speech_prob >= 0.6 AND avg_logprob < -1.0),
-    # and require escalation whenever >=2 non-hallucination chars remain alongside any hallucination.
-    whisper_silence = nsp >= _SCREEN_NSP_THRESHOLD and avg_lp < _SCREEN_LOGPROB_THRESHOLD
-    if whisper_silence or cr >= _SCREEN_CR_THRESHOLD:
+    # and require escalation whenever >=2 non-hallucination chars remain (never short-circuit on CR).
+    if nsp >= _SCREEN_NSP_THRESHOLD and avg_lp < _SCREEN_LOGPROB_THRESHOLD:
         return True
     return len(_residual_non_hallucination(k, original, prompt_key)) < 2
 
