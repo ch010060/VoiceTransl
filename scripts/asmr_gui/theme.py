@@ -11,7 +11,8 @@ from PyQt6.QtWidgets import QProxyStyle, QStyle, QStyleFactory
 
 THEME = {
     "window": "#111923", "surface": "#1b2836", "control": "#24364a",
-    "table": "#15212d", "alternate": "#1a2a39", "selected": "#254e72",
+    "table": "#15212d", "alternate": "#1a2a39", "work_row": "#1c2e40",
+    "selected": "#254e72",
     "border": "#3d566e", "separator": "#2a4054", "primary": "#2584e8",
     "accent": "#2584e8", "hover": "#304b65", "pressed": "#17344f",
     "disabled": "#202d3b", "success": "#5cdbab", "warning": "#f0bd70",
@@ -25,7 +26,13 @@ QWidget#surface { background:$window; border:1px solid $border; border-radius:10
 QWidget#titlebar { background:#0e1720; border-bottom:1px solid $separator; }
 QLabel { background:transparent; }
 QLabel#appTitle { font-weight:600; font-size:14px; }
+QLabel#titleBadge { color:#9ccbff; background:rgba(133,201,255,0.12);
+ border:1px solid rgba(133,201,255,0.32); border-radius:9px; padding:2px 9px; font-size:12px; }
 QLabel#muted { color:$muted; }
+QLabel#logCounterError { color:#ff9ba5; background:rgba(242,126,137,0.20);
+ border:1px solid rgba(242,126,137,0.50); border-radius:8px; padding:1px 7px; font-size:11px; font-weight:600; }
+QLabel#logCounterWarn { color:#f4c878; background:rgba(240,189,112,0.18);
+ border:1px solid rgba(240,189,112,0.48); border-radius:8px; padding:1px 7px; font-size:11px; font-weight:600; }
 QWidget#summary { background:#1b2d3d; border:1px solid $border; border-radius:7px; }
 QLabel#summaryState { font-size:14px; font-weight:700; color:$info; }
 QLabel#summaryNumbers { font-weight:600; color:#c8d8e8; font-size:12px; }
@@ -48,7 +55,7 @@ QPushButton#windowDot { padding:0; min-height:0; border:0; border-radius:7px; }
 QTreeView { background:$table; alternate-background-color:$alternate; color:$text;
  border:1px solid $border; border-radius:7px; selection-background-color:$selected;
  selection-color:white; outline:0; }
-QTreeView::item { border-bottom:1px solid $separator; padding:5px 4px; }
+QTreeView::item { border-bottom:1px solid $separator; padding:6px 4px; }
 QTreeView::item:selected { background:$selected; }
 QHeaderView::section { background:#293e53; color:#c4d6e8; padding:8px 6px;
  border:0; border-bottom:1px solid #5a738d; border-right:1px solid #3d566e; font-weight:600; }
