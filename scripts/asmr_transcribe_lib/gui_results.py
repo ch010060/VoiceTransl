@@ -21,7 +21,12 @@ from .gui_errors import ERROR_REASONS, curate_failure
 from .gui_logging import DiagnosticLog, RunLogFormatter
 from .planner import AUDIO_EXTENSIONS
 from .scan_cache import is_within_resolved
-from .stereo_rescue import POLICY as RESCUE_POLICY, WARNING as RESCUE_WARNING, replay_rescue
+from .stereo_rescue import (
+    POLICY as RESCUE_POLICY,
+    SUPPORTED_POLICIES as SUPPORTED_RESCUE_POLICIES,
+    WARNING as RESCUE_WARNING,
+    replay_rescue,
+)
 from .srt_normalization import (normalize_srt_bytes, WARNING_CODE, MAX_BACKWARD_MS_PER_CUE,
                                 MAX_REVERSED_CUES, MAX_REVERSED_PERCENT, FALLBACK_WARNING_CODE)
 
@@ -733,11 +738,11 @@ def _verify_rescue(run_dir, receipt):
         raise ProtocolError("invalid stereo rescue receipt")
     try:
         audit = read_json(safe_ref(run_dir, ref))
-        if (_digest(audit) != link.get("hash") or audit["policy"] != RESCUE_POLICY
+        if (_digest(audit) != link.get("hash") or audit["policy"] not in SUPPORTED_RESCUE_POLICIES
                 or any(audit[k] != receipt[k] for k in
                        ("track_id", "run_id", "plan_hash", "source_stamp", "settings_hash"))):
             raise ProtocolError("stereo rescue identity mismatch")
-        candidate = replay_rescue(audit["raw"].encode("utf8"), audit["evidence"])
+        candidate = replay_rescue(audit["raw"].encode("utf8"), audit["evidence"], policy=audit["policy"])
         if hashlib.sha256(candidate).hexdigest() != audit["candidate_hash"]:
             raise ProtocolError("stereo rescue hash mismatch")
         return audit

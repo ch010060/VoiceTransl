@@ -169,7 +169,7 @@ class RunLogFormatter:
             if "ASR_HIGH_REPETITION" in payload.get("warnings", []):
                 message += " · 轉錄內容高度重複，請核對原音"
             if "ASR_STEREO_RESCUED" in payload.get("warnings", []):
-                message += " · 已用左右聲道局部重辨識修復字幕"
+                message += " · 已局部重辨識修復或清理幻覺字幕"
             if FALLBACK_WARNING_CODE in payload.get("warnings", []):
                 message += " · " + FALLBACK_WARNING_CODE + "（單段小幅倒退已受限修復，證據見收據）"
             elif WARNING_CODE in payload.get("warnings", []):
