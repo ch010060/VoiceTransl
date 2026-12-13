@@ -32,6 +32,12 @@ _CREDIT_RE = re.compile(
 # Keep v1 exclusion regex frozen so historical v1 receipts remain replayable.
 _HALLUC_RE_V1 = re.compile(r"ご視聴|おやすみ|お疲れ|ありがとうございました|(.{1,6})\1{2}")
 _HALLUC_RE_V2 = re.compile(r"ご視聴|おやすみ|お疲れ|ありがとうございました|ちゃんねる登録|(.{1,6})\1{2}")
+_HALLUC_SPAN_RE = re.compile(
+    r"(?:(?:最後|本日|今回)(?:まで|も))?ご視聴(?:本当に|誠に)?ありがとうございまし?た"
+    r"|ちゃんねる登録(?:と高評価)?を?(?:よろしく)?お願いします"
+    r"|おやすみ(?:なさい)?|お疲れ(?:様(?:でした)?)?|ありがとうございまし?た"
+    r"|ご視聴|(.{1,6})\1{2,}"
+)
 
 
 def _key(text):
@@ -153,15 +159,44 @@ def _valid_screen_entry(entry):
             and 0 <= nsp <= 1 and avg_lp <= 0 and cr >= 0)
 
 
+def _hallucination_mask(key, original, prompt_key):
+    """Return boolean mask marking characters in `key` that belong to known hallucinations/loops."""
+    n = len(key)
+    mask = [False] * n
+    if not n:
+        return mask
+    if _is_prompt_leak(key, prompt_key) or _is_credit(key):
+        return [True] * n
+    if len(original) >= 4:
+        pos = key.find(original)
+        while pos != -1:
+            for idx in range(pos, pos + len(original)):
+                mask[idx] = True
+            pos = key.find(original, pos + len(original))
+    for match in _HALLUC_SPAN_RE.finditer(key):
+        for idx in range(match.start(), match.end()):
+            mask[idx] = True
+    for block in SequenceMatcher(None, key, prompt_key, autojunk=False).get_matching_blocks():
+        if block.size >= 8:
+            for idx in range(block.a, block.a + block.size):
+                mask[idx] = True
+    return mask
+
+
+def _residual_non_hallucination(key, original, prompt_key):
+    mask = _hallucination_mask(key, original, prompt_key)
+    return "".join(ch for ch, is_h in zip(key, mask) if not is_h)
+
+
 def _screen_is_nonspeech(entry, original, prompt_key):
     text, nsp, avg_lp, cr = entry
     k = _key(text)
-    # Match Whisper's native silence gate (no_speech_prob >= 0.6 AND avg_logprob < -1.0)
-    # so confident decoded dialogue is always escalated to Stage 2 regardless of nsp.
+    # Match Whisper's native silence gate (no_speech_prob >= 0.6 AND avg_logprob < -1.0),
+    # and require escalation whenever >=2 non-hallucination chars remain alongside any hallucination.
     whisper_silence = nsp >= _SCREEN_NSP_THRESHOLD and avg_lp < _SCREEN_LOGPROB_THRESHOLD
-    return (len(k) < 2 or original in k
-            or _is_hallucination_text(k, prompt_key, policy=POLICY)
-            or whisper_silence or cr >= _SCREEN_CR_THRESHOLD)
+    if whisper_silence or cr >= _SCREEN_CR_THRESHOLD:
+        return True
+    return len(_residual_non_hallucination(k, original, prompt_key)) < 2
 
 
 def _can_drop_screen(screen, original, prompt):
@@ -187,10 +222,22 @@ def _has_speech_in_run(run, spans, original, prompt_key):
     words = [(x, y, t, p) for x, y, t, p in run if x < end and y > start and _key(t)]
     if not words:
         return False
-    joined = _key("".join(w[2] for w in words))
-    if len(joined) < 2 or original in joined or _is_hallucination_text(joined, prompt_key, policy=POLICY):
+    word_keys = [_key(w[2]) for w in words]
+    joined = "".join(word_keys)
+    mask = _hallucination_mask(joined, original, prompt_key)
+    residual_len = sum(1 for is_h in mask if not is_h)
+    if residual_len < 2:
         return False
-    return median(w[3] for w in words) >= .7
+    # Evaluate confidence over words contributing non-hallucination characters so a low-prob
+    # hallucinated suffix cannot drag down clean dialogue confidence.
+    clean_probs = []
+    offset = 0
+    for wk, w in zip(word_keys, words):
+        end_off = offset + len(wk)
+        if any(not mask[idx] for idx in range(offset, end_off)):
+            clean_probs.append(w[3])
+        offset = end_off
+    return bool(clean_probs) and median(clean_probs) >= .7
 
 
 def _select(trials, spans, original, prompt, *, policy=POLICY):

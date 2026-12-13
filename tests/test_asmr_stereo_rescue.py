@@ -487,8 +487,13 @@ def test_stage1_screen_drop_and_tamper_verification():
     screen_high_nsp_speech = [["窓を開けて。", 0.61, -0.35, 0.8], ["", 0.99, -5.0, 0.0]]
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_high_nsp_speech}])
+    # Mixed screen containing clean dialogue alongside the hallucination MUST escalate, never drop.
+    screen_mixed = [[f"窓を開けて。{credit}", 0.01, -0.2, 0.95], ["", 0.99, -5.0, 0.0]]
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_mixed}])
 
-    # Padded reproduction outside the target interval must NOT suppress protection for in-target speech.
+    # Padded reproduction outside the target interval AND mixed in-target dialogue+hallucination
+    # must NOT suppress protection for recovered dialogue.
     single_span = [(5.0, 7.0)]
     padded_outer_repro = [
         [[], [], [], []],
@@ -497,6 +502,13 @@ def test_stage1_screen_drop_and_tamper_verification():
     assert not sr._can_drop(padded_outer_repro, single_span, sr._key(credit), DEFAULT_ASMR_INITIAL_PROMPT)
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "trials": padded_outer_repro}])
+    mixed_in_target = [
+        [[], [], [], []],
+        [[[5.1, 5.6, "窓を開けて。", 0.95], [5.7, 6.8, credit, 0.2]] for _ in range(4)],
+    ]
+    assert not sr._can_drop(mixed_in_target, single_span, sr._key(credit), DEFAULT_ASMR_INITIAL_PROMPT)
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "trials": mixed_in_target}])
 
     # Non-finite values (NaN / Inf) or positive avg_logprob in screen must be rejected.
     with pytest.raises(ValueError):
