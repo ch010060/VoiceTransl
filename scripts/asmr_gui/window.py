@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from PyQt6.QtCore import QByteArray, QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer
-from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPen
+from PyQt6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
     QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
@@ -24,6 +24,8 @@ from time import monotonic
 from .app_icon import application_icon
 from .run_model import format_elapsed
 from .settings import SettingsDialog, default_settings
+from .srt_preview import SrtPreviewDialog
+from .taskbar_progress import TaskbarProgress
 from .theme import THEME, action_icon
 from .tree_model import ROLE_NODE, WorkFilterProxyModel, WorkTrackModel
 
@@ -316,6 +318,12 @@ class BatchWindow(QMainWindow):
         self.batch_progress = BatchProgressBar()
         self.batch_progress.setObjectName("batchProgress")
         summary_top.addWidget(self.batch_progress, 1)
+        self.jump_active_button = QPushButton("跳至執行中")
+        self.jump_active_button.setToolTip("捲動並展開目前正在處理的作品與音軌")
+        self.jump_active_button.setStyleSheet("padding:2px 8px;min-height:17px;")
+        self.jump_active_button.clicked.connect(self._jump_to_active)
+        self.jump_active_button.setVisible(False)
+        summary_top.addWidget(self.jump_active_button)
         self.batch_elapsed_label = QLabel("耗時 —")
         self.batch_elapsed_label.setObjectName("muted")
         self.batch_elapsed_label.setMinimumWidth(74)
@@ -375,6 +383,7 @@ class BatchWindow(QMainWindow):
         self.tree.setMinimumHeight(140)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._show_tree_context_menu)
+        self.tree.doubleClicked.connect(self._on_tree_double_clicked)
         self.tree_model = WorkTrackModel(controller.run_model, self)
         self.proxy = WorkFilterProxyModel(self)
         self.proxy.setSourceModel(self.tree_model)
@@ -456,6 +465,12 @@ class BatchWindow(QMainWindow):
         outer.addWidget(footer)
         self._batch_started = None
         self._pending_notice = None
+        self._taskbar = TaskbarProgress()
+        self._shortcuts = [
+            QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_search),
+            QShortcut(QKeySequence("Escape"), self, activated=self._clear_search_shortcut),
+            QShortcut(QKeySequence("F5"), self, activated=self._scan_shortcut),
+        ]
         controller.completed.connect(self._completed)
         controller.state_changed.connect(self._batch_state)
         controller.state_changed.connect(self._sync)
@@ -850,7 +865,59 @@ class BatchWindow(QMainWindow):
                                        or self.controller.last_run_dir is not None)
         self.output_button.setEnabled(bool(self.controller.root))
         self.output_button.setToolTip(f"開啟輸出所在根目錄：{self.controller.root}" if self.controller.root else "開啟輸出目錄")
+        has_active = bool(self.controller.run_model.active_track_ids or self.controller.run_model.active_work_ids)
+        self.jump_active_button.setVisible(has_active)
         self.tree.viewport().update()
+
+    def _sync_taskbar_progress(self, ratio: float) -> None:
+        hwnd = int(self.winId()) if self.isVisible() else 0
+        state = self.controller.state
+        summary = self.controller.run_model.summary()
+        failed = summary.get("failed", 0)
+        if state in {"SCANNING", "PREFLIGHT", "STARTING", "RECONCILING"}:
+            self._taskbar.update(hwnd, "indeterminate", 0, 100)
+        elif state == "RUNNING":
+            tb_state = "error" if failed else "normal"
+            self._taskbar.update(hwnd, tb_state, int(round(max(0.0, min(1.0, ratio)) * 1000)), 1000)
+        elif state == "STOPPING":
+            self._taskbar.update(hwnd, "paused", int(round(max(0.0, min(1.0, ratio)) * 1000)), 1000)
+        elif state in {"ERROR", "CLEANUP_FAILED"}:
+            self._taskbar.update(hwnd, "error", max(1, int(round(max(0.0, min(1.0, ratio)) * 1000))), 1000)
+        else:
+            self._taskbar.clear(hwnd)
+
+    def _focus_search(self):
+        self.search_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search_edit.selectAll()
+
+    def _clear_search_shortcut(self):
+        if self.search_edit.text():
+            self.search_edit.clear()
+
+    def _scan_shortcut(self):
+        if self.controller.safe_to_edit:
+            self._scan()
+
+    def _jump_to_active(self):
+        model = self.controller.run_model
+        target_id = next(iter(model.active_track_ids), None) or next(iter(model.active_work_ids), None)
+        if target_id is None:
+            return
+        src_index = self.tree_model.index_for_id(target_id, 0)
+        if not src_index.isValid():
+            return
+        proxy_index = self.proxy.mapFromSource(src_index)
+        if not proxy_index.isValid():
+            self.search_edit.clear()
+            self.filter_combo.setCurrentIndex(0)
+            proxy_index = self.proxy.mapFromSource(src_index)
+        if not proxy_index.isValid():
+            return
+        parent = proxy_index.parent()
+        if parent.isValid():
+            self.tree.setExpanded(parent, True)
+        self.tree.setCurrentIndex(proxy_index)
+        self.tree.scrollTo(proxy_index, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def _refresh_batch_progress(self, summary=None, tone=None):
         summary = summary if summary is not None else self.controller.run_model.summary()
@@ -876,6 +943,7 @@ class BatchWindow(QMainWindow):
                 tone,
                 all_skipped=planned > 0,
             )
+        self._sync_taskbar_progress(self.batch_progress.ratio())
 
     def _refresh_batch_elapsed(self):
         elapsed = self.controller.run_model.batch_elapsed()
@@ -1117,6 +1185,53 @@ class BatchWindow(QMainWindow):
         self._append_log(f"[{title}] " + summary.replace("\n", " | "))
         QMessageBox.information(self, "音軌" + title, summary)
 
+    def _track_subtitle_path(self, track) -> Path | None:
+        plan = self.controller.run_model.plan
+        if plan is None:
+            return None
+        task = track.task
+        if plan.mode == "transcribe_only":
+            candidates = (task.transcribe_srt_path, task.final_srt_path, task.existing_subtitle_path)
+        else:
+            candidates = (task.final_srt_path, task.existing_subtitle_path, task.transcribe_srt_path)
+        for candidate in candidates:
+            if candidate is None:
+                continue
+            path = Path(candidate)
+            if path.is_file() and is_within_resolved(path, plan.root):
+                return path
+        return None
+
+    def _preview_subtitle(self, srt_path: Path):
+        dialog = SrtPreviewDialog(srt_path, self, open_external=self._open_local_path)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.open()
+        return dialog
+
+    def _on_tree_double_clicked(self, index):
+        if not index.isValid():
+            return
+        node = index.data(ROLE_NODE)
+        if not isinstance(node, dict) or node.get("kind") != "track":
+            return
+        track = self.controller.run_model.track_index.get(node["id"])
+        state = self.controller.run_model.tracks.get(node["id"])
+        if track is None or state is None:
+            return
+        completion = self.controller.run_model.completion
+        has_problem = (
+            state.status in {"failed", "cancelled", "interrupted", "not_started"}
+            or bool(state.warnings)
+            or bool(completion and track.track_id in completion.notes)
+        )
+        srt_path = self._track_subtitle_path(track)
+        if state.status == "failed" or (has_problem and srt_path is None):
+            self._show_track_failure_summary(track, state)
+        elif srt_path is not None:
+            self._preview_subtitle(srt_path)
+        elif has_problem:
+            self._show_track_failure_summary(track, state)
+
     def _build_tree_context_menu(self, index) -> QMenu | None:
         if not index.isValid():
             return None
@@ -1144,6 +1259,15 @@ class BatchWindow(QMainWindow):
             state = self.controller.run_model.tracks.get(node["id"])
             if track is None:
                 return None
+            srt_path = self._track_subtitle_path(track)
+            if srt_path is not None:
+                menu.addAction("快速預覽字幕（.srt）").triggered.connect(
+                    lambda _checked=False, p=srt_path: self._preview_subtitle(p)
+                )
+                menu.addAction("開啟字幕檔（.srt）").triggered.connect(
+                    lambda _checked=False, p=srt_path: self._open_local_path(p)
+                )
+                menu.addSeparator()
             folder = track.task.audio_path.parent
             valid_folder = folder.is_dir() and is_within_resolved(folder, plan.root)
             open_act = menu.addAction("開啟所在資料夾")
@@ -1187,6 +1311,8 @@ class BatchWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._close_authorized or self.controller.request_close():
+            self._taskbar.clear(int(self.winId()) if self.isVisible() else 0)
+            self._taskbar.close()
             self._save_window_state()
             QApplication.instance().removeEventFilter(self)
             event.accept()
