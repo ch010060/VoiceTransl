@@ -1,8 +1,23 @@
 """Non-blocking batch result dialog."""
+from string import Template
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from .run_model import format_elapsed
+from .theme import THEME
+
+_DIALOG_STYLE = Template("""
+    QDialog { background:$window; }
+    QLabel { color:#cad9e8; font-size:13px; background:transparent; }
+    QFrame#metrics { background:$surface; border:1px solid $separator; border-radius:9px; }
+    QLabel#caption { color:$muted; font-size:12px; }
+    QLabel#value { color:$text; font-family:'Cascadia Mono','Consolas'; font-size:19px; font-weight:600; }
+    QPushButton { background:$control; color:$text; border:1px solid $border;
+                  border-radius:6px; padding:7px 16px; min-width:58px; }
+    QPushButton#primary { background:$primary; border-color:#65b3ff; color:white; font-weight:600; }
+    QPushButton:hover, QPushButton#primary:hover { background:#348ae1; }
+""").substitute(THEME)
 
 
 class CompletionDialog(QDialog):
@@ -10,22 +25,12 @@ class CompletionDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("批次執行結果")
         self.setMinimumWidth(490)
-        self.setStyleSheet("""
-            QDialog { background:#111c28; }
-            QLabel { color:#cad9e8; font-size:13px; background:transparent; }
-            QFrame#metrics { background:#203144; border-radius:9px; }
-            QLabel#caption { color:#9fb5ce; font-size:12px; }
-            QLabel#value { color:#f3f7fd; font-size:19px; font-weight:600; }
-            QPushButton { background:#233449; color:white; border:1px solid #47617c;
-                          border-radius:6px; padding:7px 16px; min-width:58px; }
-            QPushButton#primary { background:#2779cd; border-color:#4e9fea; }
-            QPushButton:hover, QPushButton#primary:hover { background:#348ae1; }
-        """)
+        self.setStyleSheet(_DIALOG_STYLE)
         color, background, symbol = {
-            "success": ("#6cdbae", "#193735", "✓"),
-            "warning": ("#ffcb70", "#3a3228", "⚠"),
-            "error": ("#ff8387", "#3b2731", "×"),
-            "stopped": ("#b6c9de", "#29394b", "■"),
+            "success": (THEME["success"], "#193735", "✓"),
+            "warning": (THEME["warning"], "#3a3228", "⚠"),
+            "error": (THEME["error"], "#3b2731", "×"),
+            "stopped": (THEME["muted"], "#29394b", "■"),
         }[summary.tone]
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 20)

@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from PyQt6.QtCore import QAbstractItemModel, QModelIndex, QSortFilterProxyModel, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QIcon, QPixmap, QPainter, QPen
 
+from .theme import THEME
 from .run_model import TERMINAL, format_elapsed, status_label
 from .completion_summary import ISSUE_FILTERS
 
@@ -35,6 +36,9 @@ class WorkTrackModel(QAbstractItemModel):
         self._works = []
         self._nodes = {}
         self._audio_icon = None
+        self._mono_font = QFont("Cascadia Mono")
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
+        self._mono_font.setPixelSize(12)
         run_model.changed.connect(self._changed)
         self._rebuild()
         self._timer = QTimer(self)
@@ -185,14 +189,45 @@ class WorkTrackModel(QAbstractItemModel):
             return None
         if role == Qt.ItemDataRole.DecorationRole and column == 0 and node.kind == "track":
             return self._track_icon()
-        if role == Qt.ItemDataRole.FontRole and node.kind == "work":
-            font = QFont()
-            font.setBold(True)
-            return font
+        if role == Qt.ItemDataRole.FontRole:
+            if column == 3:
+                font = QFont(self._mono_font)
+                font.setBold(node.kind == "work")
+                return font
+            if node.kind == "work":
+                font = QFont()
+                font.setBold(True)
+                return font
+            return None
+        if role == Qt.ItemDataRole.BackgroundRole and node.kind == "work":
+            return QColor(THEME["work_row"])
         if role == Qt.ItemDataRole.TextAlignmentRole and column == 3:
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        if role == Qt.ItemDataRole.ForegroundRole and column in (1, 2):
-            return QColor(TONE_COLORS[self._node_data(node)["tone"]])
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if column in (1, 2):
+                return QColor(TONE_COLORS[self._node_data(node)["tone"]])
+            if column == 0:
+                info = self._node_data(node)
+                if info["tone"] == "danger":
+                    return QColor("#ffd4da")
+                if node.kind == "work":
+                    if info["status"] == "ready" and info["planned"] and info["actionable_planned"] == 0:
+                        return QColor("#8a9db3")
+                    if info["finished"] and not info["failed"] and info["tone"] != "warning":
+                        return QColor("#b3c5d8")
+                else:
+                    if info["status"] in {"skipped", "copied"}:
+                        return QColor("#8a9db3")
+                    if info["status"] in {"success", "transcribed"} and info["tone"] != "warning":
+                        return QColor("#b8cada")
+            if column == 3:
+                info = self._node_data(node)
+                if info["tone"] == "active":
+                    return QColor("#8ec1ff")
+                if info["tone"] == "danger":
+                    return QColor("#ff9ba5")
+                return QColor(THEME["muted"])
+            return None
         if role == Qt.ItemDataRole.ToolTipRole:
             if node.kind == "work":
                 work = self.run_model.work_index[node.id]
