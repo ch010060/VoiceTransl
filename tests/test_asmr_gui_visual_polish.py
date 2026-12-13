@@ -156,6 +156,12 @@ def test_log_classification_filter_counters_and_clear(app, tmp_path, monkeypatch
     assert _classify_log_level("[19:00:05] 批次結束：執行完成 · 成功 0／僅轉錄 0／複製 0／略過 3／失敗 0／停止 0／未執行 0") == "success"
     assert _classify_log_level("[19:00:05] [RJ001] 作品結算（未完整完成） · 成功 1／失敗 0／停止 1／未執行 0") == "warn"
     assert _classify_log_level("[19:00:05] [RJ001] 作品結算（含失敗） · 成功 1／失敗 1／停止 0／未執行 0") == "error"
+    # Formatter-generated quality warnings on completed tracks must classify as warn (not success)
+    assert _classify_log_level("[19:00:06] [RJ001] 01.wav 完成翻譯 · 轉錄內容高度重複，請核對原音 · 10s") == "warn"
+    assert _classify_log_level("[19:00:06] [RJ001] 01.wav 完成翻譯 · 已局部重辨識修復或清理幻覺字幕 · 10s") == "warn"
+    assert _classify_log_level("[19:00:06] [RJ001] 01.wav 完成翻譯 · SRT_TIMESTAMP_FALLBACK_USED（單段小幅倒退已受限修復） · 10s") == "warn"
+    assert _classify_log_level("[19:00:06] [RJ001] 01.wav 完成翻譯 · SRT_TIMESTAMP_NORMALIZED（時間軸已受限正規化） · 10s") == "warn"
+    assert _classify_log_level("[19:00:06] [批次] 使用者要求停止 · 計畫 2 音軌 · 成功 1／失敗 0／停止 1／未執行 0") == "warn"
 
     ctrl = Controller(state_root=tmp_path / "state", project_root=tmp_path)
     win = BatchWindow(ctrl)

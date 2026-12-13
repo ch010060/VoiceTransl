@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from scripts.asmr_transcribe_lib.gui_results import read_json, safe_ref
 from scripts.asmr_transcribe_lib.scan_cache import is_within_resolved
+from scripts.asmr_transcribe_lib.srt_normalization import FALLBACK_WARNING_CODE, WARNING_CODE
 from .delegates import ProgressDelegate, StatusBadgeDelegate
 from .completion_dialog import CompletionDialog
 from .completion_summary import ISSUE_FILTERS
@@ -162,7 +163,10 @@ _LOG_ERROR_TOKENS = (
     "CLEANUP_FAILED", "PLAN_REJECTED", "OUTPUT_NAMESPACE_COLLISION", "UNREACHABLE",
 )
 _LOG_WARN_TOKENS = (
-    "警告", "⚠", "重試", "[問題摘要]", "問題摘要", "中斷", "未完整", "WARNING", "不存在", "無效",
+    "警告", "⚠", "重試", "[問題摘要]", "問題摘要", "中斷", "未完整", "異常退出",
+    "使用者停止", "使用者要求停止", "已停止", "原因待核對",
+    "轉錄內容高度重複", "已局部重辨識修復", WARNING_CODE, FALLBACK_WARNING_CODE,
+    "WARNING", "不存在", "無效",
 )
 _LOG_SUCCESS_TOKENS = (
     "已完成", "完成翻譯", "完成轉錄", "複製完成", "共用字幕完成", "執行完成", "全部完成", "本次批次已結束", "✓", "成功",
