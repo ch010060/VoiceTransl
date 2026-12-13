@@ -1,13 +1,17 @@
 """Dedicated native ASMR workstation; the controller owns every execution action."""
 from __future__ import annotations
 
+from collections import deque
 import json
 from pathlib import Path
 import re
 from urllib.parse import urlsplit, urlunsplit
 
-from PyQt6.QtCore import QByteArray, QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer
-from PyQt6.QtGui import QColor, QDesktopServices, QKeySequence, QPainter, QPen, QShortcut
+from PyQt6.QtCore import QByteArray, QEvent, QRectF, QSettings, QSize, Qt, QUrl, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor, QDesktopServices, QFont, QKeySequence, QPainter, QPen, QShortcut,
+    QSyntaxHighlighter, QTextCharFormat,
+)
 from PyQt6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
     QFileDialog, QGridLayout, QHBoxLayout, QHeaderView,
@@ -17,7 +21,8 @@ from PyQt6.QtWidgets import (
 
 from scripts.asmr_transcribe_lib.gui_results import read_json, safe_ref
 from scripts.asmr_transcribe_lib.scan_cache import is_within_resolved
-from .delegates import ProgressDelegate
+from scripts.asmr_transcribe_lib.srt_normalization import FALLBACK_WARNING_CODE, WARNING_CODE
+from .delegates import ProgressDelegate, StatusBadgeDelegate
 from .completion_dialog import CompletionDialog
 from .completion_summary import ISSUE_FILTERS
 from time import monotonic
@@ -52,6 +57,165 @@ class ElidingLabel(QLabel):
         painter.setPen(self.palette().color(self.foregroundRole()))
         painter.drawText(self.rect(), Qt.AlignmentFlag.AlignVCenter,
                          self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width()))
+
+
+class SummaryMetricsLabel(ElidingLabel):
+    """Paints semantic color segments/pills while keeping plain text() intact."""
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self._segments: list[tuple[str, str, bool]] = []
+
+    def set_segments(self, segments: list[tuple[str, str, bool]]) -> None:
+        self._segments = list(segments)
+        plain = "   ".join(label for label, _, _ in self._segments if label)
+        self.setText(plain)
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._segments:
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x = 0.0
+        max_x = float(self.width())
+        h = float(self.height())
+        base_font = self.font()
+        bold_font = QFont(base_font)
+        bold_font.setBold(True)
+        for label, tone, emphasized in self._segments:
+            if not label or x >= max_x - 8:
+                break
+            font = bold_font if emphasized else base_font
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            if label == "│":
+                painter.setPen(QColor(THEME["border"]))
+                w = float(metrics.horizontalAdvance(label))
+                painter.drawText(QRectF(x, 0, min(w + 2, max_x - x), h), Qt.AlignmentFlag.AlignVCenter, label)
+                x += w + 10.0
+                continue
+            color = QColor(THEME.get(tone, THEME["text"]))
+            if emphasized:
+                pad_x = 7.0
+                pill_w = min(max_x - x, metrics.horizontalAdvance(label) + pad_x * 2)
+                pill_h = min(h - 2.0, 20.0)
+                top = (h - pill_h) / 2.0
+                bg = QColor(color)
+                bg.setAlpha(68)
+                border = QColor(color)
+                border.setAlpha(175)
+                painter.setPen(QPen(border, 1.0))
+                painter.setBrush(bg)
+                painter.drawRoundedRect(QRectF(x, top, pill_w, pill_h), 5.0, 5.0)
+                painter.setPen(QColor("#fff0f2") if tone == "error" else color)
+                text_w = max(0.0, pill_w - pad_x * 2)
+                elided = metrics.elidedText(label, Qt.TextElideMode.ElideRight, int(text_w))
+                painter.drawText(QRectF(x + pad_x, top, text_w, pill_h), Qt.AlignmentFlag.AlignVCenter, elided)
+                x += pill_w + 10.0
+            else:
+                avail = max(0.0, max_x - x)
+                elided = metrics.elidedText(label, Qt.TextElideMode.ElideRight, int(avail))
+                painter.setPen(color)
+                painter.drawText(QRectF(x, 0, avail, h), Qt.AlignmentFlag.AlignVCenter, elided)
+                x += float(metrics.horizontalAdvance(elided)) + 12.0
+
+
+class _HealthChip(QWidget):
+    """Clickable footer backend status chip with colored indicator dot."""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, label: ElidingLabel, parent=None):
+        super().__init__(parent)
+        self._clickable = True
+        self.dot = QLabel()
+        self.dot.setFixedSize(10, 10)
+        self.dot.setStyleSheet(f"background:{THEME['warning']};border-radius:5px;")
+        self.label = label
+        row = QHBoxLayout(self)
+        row.setContentsMargins(4, 2, 4, 2)
+        row.setSpacing(7)
+        row.addWidget(self.dot)
+        row.addWidget(self.label, 1)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_tone(self, tone: str) -> None:
+        colors = {
+            "success": THEME["success"],
+            "warning": THEME["warning"],
+            "error": THEME["error"],
+            "muted": "#667b92",
+        }
+        self.dot.setStyleSheet(f"background:{colors.get(tone, THEME['muted'])};border-radius:5px;")
+
+    def set_clickable(self, enabled: bool) -> None:
+        self._clickable = bool(enabled)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+
+    def mouseReleaseEvent(self, event):
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+_LOG_TS_RE = re.compile(r"^\[[^\]]+\]")
+_ZERO_COUNT_RE = re.compile(r"(?:失敗|錯誤|警告|停止|未執行|成功)\s*[:：]?\s*0(?!\d)")
+_LOG_ERROR_TOKENS = (
+    "[失敗摘要]", "錯誤代碼", "失敗", "錯誤", "ERROR", "FAILED",
+    "CLEANUP_FAILED", "PLAN_REJECTED", "OUTPUT_NAMESPACE_COLLISION", "UNREACHABLE",
+)
+_LOG_WARN_TOKENS = (
+    "警告", "⚠", "重試", "[問題摘要]", "問題摘要", "中斷", "未完整", "異常退出",
+    "使用者停止", "使用者要求停止", "已停止", "原因待核對",
+    "轉錄內容高度重複", "已局部重辨識修復", WARNING_CODE, FALLBACK_WARNING_CODE,
+    "WARNING", "不存在", "無效",
+)
+_LOG_SUCCESS_TOKENS = (
+    "已完成", "完成翻譯", "完成轉錄", "複製完成", "共用字幕完成", "執行完成", "全部完成", "本次批次已結束", "✓", "成功",
+)
+
+
+def _classify_log_level(text: str) -> str:
+    # Strip zero-count summary clauses (e.g. "失敗 0" / "成功 0") so clean summaries are never misclassified.
+    cleaned = _ZERO_COUNT_RE.sub("", text)
+    if any(token in cleaned for token in _LOG_ERROR_TOKENS):
+        return "error"
+    if any(token in cleaned for token in _LOG_WARN_TOKENS):
+        return "warn"
+    if any(token in cleaned for token in _LOG_SUCCESS_TOKENS):
+        return "success"
+    return "info"
+
+
+class _LogHighlighter(QSyntaxHighlighter):
+    """Non-mutating severity coloring for the read-only log console."""
+
+    def __init__(self, document):
+        super().__init__(document)
+        self._ts_fmt = QTextCharFormat()
+        self._ts_fmt.setForeground(QColor("#6d849c"))
+        self._formats = {}
+        for level, hex_color in (
+            ("error", "#ff8795"),
+            ("warn", "#f4c878"),
+            ("success", "#72e0b4"),
+            ("info", "#b6c9dc"),
+        ):
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(hex_color))
+            self._formats[level] = fmt
+
+    def highlightBlock(self, text: str) -> None:
+        if not text:
+            return
+        level = _classify_log_level(text)
+        self.setFormat(0, len(text), self._formats[level])
+        match = _LOG_TS_RE.match(text)
+        if match:
+            self.setFormat(0, match.end(), self._ts_fmt)
 
 
 class BatchProgressBar(QWidget):
@@ -166,15 +330,15 @@ class TitleBar(QWidget):
         title.setObjectName("appTitle")
         title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         row.addWidget(title)
-        version = QLabel("v1.0")
-        version.setObjectName("muted")
-        version.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        row.addWidget(version)
         row.addStretch()
-        self.hint = QLabel("原生批次工作台")
-        self.hint.setObjectName("muted")
-        self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        row.addWidget(self.hint)
+        self.backend_badge = QLabel("Native CT2 · Sakura Qwen3")
+        self.backend_badge.setObjectName("titleBadge")
+        self.backend_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hint = self.backend_badge
+        row.addWidget(self.backend_badge)
+
+    def set_backend_badge(self, text: str) -> None:
+        self.backend_badge.setText(text)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -238,7 +402,7 @@ class BatchWindow(QMainWindow):
         self._close_authorized = False
         self._toolbar_rows = 0
         self._startup_root = str(controller.root or self.preferences.value("last_input_root", "") or "")
-        self.setWindowTitle("VoiceTransl ASMR 批次轉錄 v1.0")
+        self.setWindowTitle("VoiceTransl ASMR 批次轉錄")
         self.setWindowIcon(application_icon())
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.FramelessWindowHint)
         self.setAcceptDrops(True)
@@ -326,16 +490,17 @@ class BatchWindow(QMainWindow):
         summary_top.addWidget(self.jump_active_button)
         self.batch_elapsed_label = QLabel("耗時 —")
         self.batch_elapsed_label.setObjectName("muted")
-        self.batch_elapsed_label.setMinimumWidth(74)
+        self.batch_elapsed_label.setStyleSheet("font-family:'Cascadia Mono','Consolas';font-size:12px;")
+        self.batch_elapsed_label.setMinimumWidth(82)
         self.batch_elapsed_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         summary_top.addWidget(self.batch_elapsed_label)
         summary_box.addLayout(summary_top)
-        self.summary_label = ElidingLabel()
+        self.summary_label = SummaryMetricsLabel()
         self.summary_label.setObjectName("summaryNumbers")
         summary_box.addWidget(self.summary_label)
         content.addWidget(summary)
         filters = QHBoxLayout()
-        filters.setSpacing(10)
+        filters.setSpacing(6)
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("search_input")
         self.search_edit.setPlaceholderText("搜尋作品或 Track（作品標題、檔名、RJ 編號…）")
@@ -344,7 +509,7 @@ class BatchWindow(QMainWindow):
         filters.addWidget(self.search_edit, 1)
         filters.addWidget(QLabel("顯示："))
         self.filter_combo = QComboBox()
-        self.filter_combo.setMinimumWidth(144)
+        self.filter_combo.setMinimumWidth(128)
         for label, code in (("全部作品", "all"), ("待處理", "pending"), ("已選作品", "selected"),
                             ("執行中", "active"), ("有失敗", "failed"), ("已結束", "finished"),
                             ("有問題", "issues"), ("有警告", "warnings"), ("未完成", "unfinished")):
@@ -352,6 +517,7 @@ class BatchWindow(QMainWindow):
         filters.addWidget(self.filter_combo)
         self.selection_label = QLabel()
         self.selection_label.setObjectName("muted")
+        self.selection_label.setStyleSheet("font-family:'Cascadia Mono','Consolas';font-size:12px;")
         filters.addWidget(self.selection_label)
         for attr, text, tip, callback in (
             ("select_all_button", "全選", "勾選全部可執行作品", lambda: self._select_all_works(True)),
@@ -363,7 +529,7 @@ class BatchWindow(QMainWindow):
         ):
             btn = QPushButton(text)
             btn.setToolTip(tip)
-            btn.setStyleSheet("padding:3px 8px;min-height:17px;")
+            btn.setStyleSheet("padding:3px 7px;min-height:17px;")
             btn.clicked.connect(callback)
             setattr(self, attr, btn)
             filters.addWidget(btn)
@@ -394,7 +560,36 @@ class BatchWindow(QMainWindow):
         self.tree.expanded.connect(lambda index: self._remember_expansion(index, True))
         self.tree.collapsed.connect(lambda index: self._remember_expansion(index, False))
         self.tree_model.modelReset.connect(self._restore_work_expansion)
-        self.tree.setItemDelegateForColumn(2, ProgressDelegate(self.tree))
+        self._status_delegate = StatusBadgeDelegate(self.tree)
+        self._progress_delegate = ProgressDelegate(self.tree)
+        self.tree.setItemDelegateForColumn(1, self._status_delegate)
+        self.tree.setItemDelegateForColumn(2, self._progress_delegate)
+        self._empty_overlay = QWidget(self.tree.viewport())
+        self._empty_overlay.setObjectName("emptyOverlay")
+        self._empty_overlay.setStyleSheet("background:transparent;")
+        empty_box = QVBoxLayout(self._empty_overlay)
+        empty_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_box.setSpacing(6)
+        self._empty_icon = QLabel()
+        self._empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_box.addWidget(self._empty_icon)
+        self._empty_title = QLabel()
+        self._empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_title.setStyleSheet("font-size:14px;font-weight:600;color:#dce7f3;")
+        empty_box.addWidget(self._empty_title)
+        self._empty_subtitle = QLabel()
+        self._empty_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_subtitle.setObjectName("muted")
+        empty_box.addWidget(self._empty_subtitle)
+        self.empty_reset_button = QPushButton("重設搜尋與篩選")
+        self.empty_reset_button.setFixedWidth(148)
+        self.empty_reset_button.clicked.connect(self._reset_view_filters)
+        empty_box.addWidget(self.empty_reset_button, 0, Qt.AlignmentFlag.AlignCenter)
+        self._empty_overlay.hide()
+        self.tree.viewport().installEventFilter(self)
+        self._busy_timer = QTimer(self)
+        self._busy_timer.setInterval(120)
+        self._busy_timer.timeout.connect(self._tick_busy_stripes)
         header = self.tree.header()
         header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -416,13 +611,26 @@ class BatchWindow(QMainWindow):
         log_header.setFixedHeight(37)
         log_row = QHBoxLayout(log_header)
         log_row.setContentsMargins(8, 0, 9, 0)
+        log_row.setSpacing(8)
         self.log_toggle = QPushButton("執行日誌")
         self.log_toggle.setCheckable(True)
         self.log_toggle.setChecked(self.preferences.value("logs/visible", True, type=bool))
         self.log_toggle.setStyleSheet("border:0;background:transparent;text-align:left;")
         self.log_toggle.clicked.connect(self._toggle_logs)
         log_row.addWidget(self.log_toggle)
+        self.log_error_badge = QLabel()
+        self.log_error_badge.setObjectName("logCounterError")
+        self.log_error_badge.hide()
+        log_row.addWidget(self.log_error_badge)
+        self.log_warn_badge = QLabel()
+        self.log_warn_badge.setObjectName("logCounterWarn")
+        self.log_warn_badge.hide()
+        log_row.addWidget(self.log_warn_badge)
         log_row.addStretch()
+        self.log_issues_only = QCheckBox("只看警告／錯誤")
+        self.log_issues_only.setChecked(False)
+        self.log_issues_only.toggled.connect(self._refresh_log_view)
+        log_row.addWidget(self.log_issues_only)
         self.notify_completion = QCheckBox("批次結束時顯示完成通知")
         self.notify_completion.setChecked(self.preferences.value("notifications/completed", True, type=bool))
         self.notify_completion.toggled.connect(lambda checked: self.preferences.setValue("notifications/completed", checked))
@@ -430,6 +638,11 @@ class BatchWindow(QMainWindow):
         self.follow_log = QCheckBox("自動捲動")
         self.follow_log.setChecked(True)
         log_row.addWidget(self.follow_log)
+        self.log_clear_button = QPushButton("清空顯示")
+        self.log_clear_button.setToolTip("只清空畫面顯示，不刪除磁碟上的完整執行日誌")
+        self.log_clear_button.setStyleSheet("padding:3px 8px;min-height:17px;")
+        self.log_clear_button.clicked.connect(self._clear_log_display)
+        log_row.addWidget(self.log_clear_button)
         self.journal_button = QPushButton("開啟完整日誌")
         self.journal_button.setToolTip("完整診斷日誌（事件紀錄保留於執行目錄）")
         self.journal_button.setIcon(action_icon("file"))
@@ -441,6 +654,8 @@ class BatchWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(1500)
         self.log_view.setMinimumHeight(65)
+        self._log_highlighter = _LogHighlighter(self.log_view.document())
+        self._log_entries: deque[tuple[str, str]] = deque(maxlen=1500)
         log_layout.addWidget(self.log_view, 1)
         self.splitter.addWidget(self.log_panel)
         self.splitter.setStretchFactor(0, 5)
@@ -455,9 +670,15 @@ class BatchWindow(QMainWindow):
         footer_row.setSpacing(14)
         self.asr_label = ElidingLabel()
         self.translation_label = ElidingLabel()
-        footer_row.addWidget(self.asr_label, 1)
+        self.asr_chip = _HealthChip(self.asr_label)
+        self.translation_chip = _HealthChip(self.translation_label)
+        self.asr_dot = self.asr_chip.dot
+        self.translation_dot = self.translation_chip.dot
+        self.asr_chip.clicked.connect(self._recheck_backends)
+        self.translation_chip.clicked.connect(self._recheck_backends)
+        footer_row.addWidget(self.asr_chip, 1)
         footer_row.addWidget(self._separator())
-        footer_row.addWidget(self.translation_label, 1)
+        footer_row.addWidget(self.translation_chip, 1)
         footer_row.addWidget(self._separator())
         self.execution_label = QLabel()
         self.execution_label.setObjectName("muted")
@@ -602,6 +823,8 @@ class BatchWindow(QMainWindow):
     def eventFilter(self, watched, event):
         if watched is self.toolbar and event.type() == QEvent.Type.Resize:
             self._layout_toolbar()
+        if watched is self.tree.viewport() and event.type() == QEvent.Type.Resize:
+            self._empty_overlay.setGeometry(self.tree.viewport().rect())
         if (isinstance(watched, QWidget) and watched.window() is self
                 and event.type() == QEvent.Type.MouseButtonPress
                 and event.button() == Qt.MouseButton.LeftButton and not self.isMaximized()):
@@ -687,6 +910,15 @@ class BatchWindow(QMainWindow):
     def _settings_changed(self):
         self._footer_settings = default_settings()
         self._footer_settings.update(self.controller.settings)
+        backend_key = str(self._footer_settings.get("transcribe_backend", "native")).lower()
+        backend_name = {"native": "Native CT2", "xxl": "XXL", "kotoba": "Kotoba"}.get(backend_key, backend_key.upper())
+        if self.controller.mode == "transcribe_only":
+            badge = f"{backend_name} · 僅轉錄"
+        else:
+            model = str(self._footer_settings.get("translate_model", ""))
+            trans_name = "Sakura Qwen3" if "qwen3" in model.lower() else ("Sakura" if "sakura" in model.lower() else "LLM")
+            badge = f"{backend_name} · {trans_name}"
+        self.title_bar.set_backend_badge(badge)
         self._backend(self.controller.last_backend)
         self._sync()
 
@@ -777,6 +1009,54 @@ class BatchWindow(QMainWindow):
         has_visible_works = self.proxy.rowCount() > 0
         self.expand_all_button.setEnabled(has_visible_works)
         self.collapse_all_button.setEnabled(has_visible_works)
+        self._update_empty_overlay()
+
+    def _reset_view_filters(self):
+        self.search_edit.clear()
+        self.filter_combo.setCurrentIndex(0)
+
+    def _update_empty_overlay(self):
+        visible_rows = self.proxy.rowCount()
+        if visible_rows > 0:
+            self._empty_overlay.hide()
+            return
+        self._empty_overlay.setGeometry(self.tree.viewport().rect())
+        total_works = self.tree_model.rowCount()
+        if total_works == 0:
+            self._empty_icon.setPixmap(action_icon("folder", "#85c9ff").pixmap(34, 34))
+            self._empty_title.setText("拖放 ASMR 作品資料夾到此處")
+            self._empty_subtitle.setText("或點選上方「掃描作品」以載入資料庫目錄")
+            self.empty_reset_button.setVisible(False)
+        else:
+            self._empty_icon.setPixmap(action_icon("scan", "#f0bd70").pixmap(34, 34))
+            self._empty_title.setText("沒有符合目前搜尋或篩選條件的作品")
+            self._empty_subtitle.setText("可清除關鍵字或切回「全部作品」以檢視所有項目")
+            self.empty_reset_button.setVisible(True)
+        self._empty_overlay.show()
+        self._empty_overlay.raise_()
+
+    def _has_busy_indeterminate(self) -> bool:
+        model = self.controller.run_model
+        for track_id in model.active_track_ids:
+            state = model.tracks.get(track_id)
+            if (state is not None and state.status == "running" and state.ratio is None
+                    and state.stage not in {"waiting_asr", "waiting_dependency"}):
+                return True
+        return False
+
+    def _sync_busy_timer(self) -> None:
+        if self._has_busy_indeterminate():
+            if not self._busy_timer.isActive():
+                self._busy_timer.start()
+        elif self._busy_timer.isActive():
+            self._busy_timer.stop()
+
+    def _tick_busy_stripes(self) -> None:
+        if not self._has_busy_indeterminate():
+            self._busy_timer.stop()
+            return
+        self._progress_delegate.stripe_offset = (self._progress_delegate.stripe_offset + 2) % 16
+        self.tree.viewport().update()
 
     def _search_changed(self, query):
         self._restoring_expansion = True
@@ -837,16 +1117,34 @@ class BatchWindow(QMainWindow):
         actionable_planned = summary.get("actionable_planned", 0)
         planned_skip = summary.get("planned_skip", 0)
         if self.controller.run_model.run_id is None and planned > 0:
-            self.summary_label.setText(
-                f"作品 {total}（已選 {selected}）   │   "
-                f"待處理 {actionable_planned} 軌   將略過 {planned_skip} 軌   總計 {planned} 軌")
+            self.summary_label.set_segments([
+                (f"作品 {total}（已選 {selected}）", "text", False),
+                ("│", "separator", False),
+                (f"待處理 {actionable_planned} 軌", "info", False),
+                (f"將略過 {planned_skip} 軌", "muted", False),
+                (f"總計 {planned} 軌", "text", False),
+            ])
         else:
-            self.summary_label.setText(
-                f"作品 {total}（已選 {selected}）   執行中 {summary.get('active_works', 0)}   │   "
-                f"成功 {summary.get('success', 0)}   失敗 {failed}   "
-                f"略過 {summary.get('skipped', 0)}   複製 {summary.get('copied', 0)}   僅轉錄 {summary.get('transcribed', 0)}")
+            active_works = summary.get("active_works", 0)
+            success_n = summary.get("success", 0)
+            skipped_n = summary.get("skipped", 0)
+            copied_n = summary.get("copied", 0)
+            transcribed_n = summary.get("transcribed", 0)
+            self.summary_label.set_segments([
+                (f"作品 {total}（已選 {selected}）", "text", False),
+                (f"執行中 {active_works}", "info" if active_works else "muted", False),
+                ("│", "separator", False),
+                (f"成功 {success_n}", "success" if success_n else "muted", False),
+                (f"失敗 {failed}", "error" if failed else "muted", bool(failed)),
+                (f"略過 {skipped_n}", "muted", False),
+                (f"複製 {copied_n}", "muted", False),
+                (f"僅轉錄 {transcribed_n}", "muted", False),
+            ])
         self.selection_label.setText(f"已選 {selected} / {total}")
         safe = self.controller.safe_to_edit
+        self.asr_chip.set_clickable(safe)
+        self.translation_chip.set_clickable(safe)
+        self._sync_busy_timer()
         selectable = summary.get("selectable_works", total)
         pending_ids = self.controller.run_model._pending_work_ids
         failed_ids = self.controller.run_model._failed_work_ids
@@ -988,8 +1286,36 @@ class BatchWindow(QMainWindow):
             f"設定模型：{self._availability_detail(translation.get('model_available'))}\n"
             f"狀態：{translation_state}\n{self._backend_error(translation, result)}"
             "推論：尚未驗證（不送出生成請求）。")
-        self.asr_label.setStyleSheet(f"color:{THEME['error'] if asr.get('error_code') else THEME['muted']};")
-        self.translation_label.setStyleSheet(f"color:{THEME['error'] if translation.get('error_code') and self.controller.mode != 'transcribe_only' else THEME['muted']};")
+        self.asr_label.setStyleSheet(f"color:{THEME['error'] if asr.get('error_code') else THEME['text'] if asr.get('available') else THEME['muted']};")
+        self.translation_label.setStyleSheet(
+            f"color:{THEME['error'] if translation.get('error_code') and self.controller.mode != 'transcribe_only' else THEME['text'] if translation.get('available') and self.controller.mode != 'transcribe_only' else THEME['muted']};"
+        )
+        self.asr_chip.set_tone(self._health_tone(asr, result))
+        self.translation_chip.set_tone(
+            "muted" if self.controller.mode == "transcribe_only"
+            else self._health_tone(translation, result, translation=True)
+        )
+
+    def _recheck_backends(self):
+        if self.controller.safe_to_edit:
+            self.controller.check_backends()
+
+    @staticmethod
+    def _health_tone(stage, result, *, translation=False) -> str:
+        if stage.get("checking"):
+            return "warning"
+        if stage.get("error_code") or result.get("error_code"):
+            return "error"
+        if translation:
+            if stage.get("api_reachable") is False or stage.get("model_available") is False:
+                return "error"
+            if stage.get("api_reachable") is True and stage.get("model_available") is True:
+                return "success"
+        if "required" in stage and not stage["required"]:
+            return "muted"
+        if stage.get("available"):
+            return "success"
+        return "warning"
 
     def _backend_state(self, stage, result, *, translation=False):
         if stage.get("checking"):
@@ -1059,13 +1385,40 @@ class BatchWindow(QMainWindow):
         return f"錯誤：{code}\n{reason}\n"
 
     def _append_log(self, message):
+        text = str(message)
+        level = _classify_log_level(text)
+        self._log_entries.append((level, text))
+        self._refresh_log_counters()
+        if self.log_issues_only.isChecked() and level not in {"error", "warn"}:
+            return
         scrollbar = self.log_view.verticalScrollBar()
         previous = scrollbar.value()
-        self.log_view.appendPlainText(str(message))
+        self.log_view.appendPlainText(text)
         if self.follow_log.isChecked():
             scrollbar.setValue(scrollbar.maximum())
         else:
             scrollbar.setValue(previous)
+
+    def _refresh_log_counters(self):
+        errors = sum(1 for level, _ in self._log_entries if level == "error")
+        warns = sum(1 for level, _ in self._log_entries if level == "warn")
+        self.log_error_badge.setText(f"{errors} 錯誤")
+        self.log_error_badge.setVisible(errors > 0)
+        self.log_warn_badge.setText(f"{warns} 警告")
+        self.log_warn_badge.setVisible(warns > 0)
+
+    def _refresh_log_view(self):
+        issues_only = self.log_issues_only.isChecked()
+        lines = [text for level, text in self._log_entries if not issues_only or level in {"error", "warn"}]
+        self.log_view.setPlainText("\n".join(lines))
+        if self.follow_log.isChecked():
+            scrollbar = self.log_view.verticalScrollBar()
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _clear_log_display(self):
+        self._log_entries.clear()
+        self.log_view.clear()
+        self._refresh_log_counters()
 
     def _toggle_logs(self, _checked=False, *, startup=False):
         visible = self.log_toggle.isChecked()
@@ -1311,6 +1664,7 @@ class BatchWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._close_authorized or self.controller.request_close():
+            self._busy_timer.stop()
             self._taskbar.clear(int(self.winId()) if self.isVisible() else 0)
             self._taskbar.close()
             self._save_window_state()

@@ -51,6 +51,7 @@ class SettingsDialog(QDialog):
         resources.addRow("本次 Track 上限", self.limit_spin)
         self._check(resources, "fast_transcribe", "啟用快速轉錄預設（batched／sentence／20 秒 chunk）")
         asr = self._tab(tabs, "ASR")
+        self._asr_form = asr
         backend = QComboBox()
         backend.addItem("Native（CT2 常駐加速，推薦）", "native")
         backend.addItem("XXL（本機執行檔）", "xxl")
@@ -65,7 +66,7 @@ class SettingsDialog(QDialog):
         self._spin(asr, "kotoba_chunk_length", "Kotoba chunk 秒數")
         self._text(asr, "faster_whisper_param", "命令模板（僅供顯示）", readonly=True)
         backend.currentIndexChanged.connect(self._sync_backend_fields)
-        info = QLabel("模型與服務須預先備妥；後端檢查不執行推論。")
+        info = QLabel("模型與服務須預先備妥；後端檢查不執行推論。內建自動品質保護已預設啟用：stereo-consensus-v2 局部幻覺搶救。")
         info.setWordWrap(True)
         info.setObjectName("muted")
         asr.addRow(info)
@@ -77,7 +78,7 @@ class SettingsDialog(QDialog):
         translation.addRow(self.custom_prompt)
         self._text(translation, "initial_prompt", "自訂 initial prompt")
         self.custom_prompt.toggled.connect(self.fields["initial_prompt"].setEnabled)
-        hint = QLabel("Sakura 的啟動與關閉由外部管理。僅轉錄模式不要求 Sakura 連線。")
+        hint = QLabel("Sakura 的啟動與關閉由外部管理。僅轉錄模式不要求 Sakura 連線。使用 Sakura 時自動啟用 per-Work 術語表以維持跨軌人名一致。")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
         translation.addRow(hint)
@@ -146,9 +147,14 @@ class SettingsDialog(QDialog):
         backend = self.fields["transcribe_backend"].currentData()
         is_kotoba = backend == "kotoba"
         is_xxl = backend == "xxl"
-        self.fields["kotoba_device"].setEnabled(is_kotoba)
-        self.fields["kotoba_chunk_length"].setEnabled(is_kotoba)
-        self.fields["faster_whisper_param"].setEnabled(is_xxl)
+        for key, visible in (
+            ("kotoba_device", is_kotoba),
+            ("kotoba_chunk_length", is_kotoba),
+            ("faster_whisper_param", is_xxl),
+        ):
+            widget = self.fields[key]
+            widget.setEnabled(visible)
+            self._asr_form.setRowVisible(widget, visible)
 
     def reset_draft(self):
         self._load(default_settings(), "full", None)
