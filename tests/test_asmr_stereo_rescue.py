@@ -435,3 +435,68 @@ def test_worker_publish_drop_audit_and_tamper_detection(tmp_path, monkeypatch):
     atomic_json(audit_path, audit)
     with pytest.raises(ProtocolError):
         _verify_rescue(store.run_dir, receipt)
+
+
+def test_codex_findings_drop_protections_and_v1_frozen_filter():
+    # Codex P1 #1: 3 clean runs + 1 reproduced run on the same channel must NOT be dropped.
+    mixed = [
+        [[], [], [], []],
+        [deepcopy(WORDS), deepcopy(WORDS), deepcopy(WORDS), [[5.0, 6.5, PHRASE, .9]]],
+    ]
+    assert sr._select(mixed, SPANS, sr._key(PHRASE), DEFAULT_ASMR_INITIAL_PROMPT) is None
+    assert not sr._can_drop(mixed, SPANS, sr._key(PHRASE), DEFAULT_ASMR_INITIAL_PROMPT)
+
+    # Codex P1 #2: short/partial real speech (<55% duration coverage) rejected by _split must NOT be dropped.
+    single_span = [(5.0, 7.0)]
+    partial_speech = [
+        [[], [], [], []],
+        [[[5.1, 5.6, "窓を開けて。", .95]] for _ in range(4)],
+    ]
+    assert sr._split(partial_speech[1][0], single_span) is None
+    assert sr._select(partial_speech, single_span, sr._key(PHRASE), DEFAULT_ASMR_INITIAL_PROMPT) is None
+    assert not sr._can_drop(partial_speech, single_span, sr._key(PHRASE), DEFAULT_ASMR_INITIAL_PROMPT)
+
+    # Codex P2: historical v1 replay must keep v1 exclusion filter frozen (allows チャンネル登録).
+    v1_parts = ["チャンネル登録", "して", "みよう。"]
+    v1_words = [[a, b - .1, t, .95] for (a, b), t in zip(SPANS, v1_parts)]
+    v1_runs = [[[], [], [], []], [deepcopy(v1_words) for _ in range(4)]]
+    raw = transcript()
+    v1_ev = [{"first": 2, "side": "R", "trials": v1_runs}]
+    replayed = sr.replay_rescue(raw, v1_ev, policy=sr.POLICY_V1)
+    assert [b.text[0] for b in parse_srt(replayed.decode("utf8"))[1:4]] == v1_parts
+    # While v2 filters チャンネル登録 out of replacement candidates.
+    assert sr._select(v1_runs, SPANS, sr._key(PHRASE), DEFAULT_ASMR_INITIAL_PROMPT, policy=sr.POLICY) is None
+
+
+def test_stage1_screen_drop_and_tamper_verification():
+    credit = "ご視聴ありがとうございました。"
+    raw = transcript(credit, count=1)
+
+    # Valid Stage-1 non-speech screen drops cleanly and replays deterministically.
+    screen_nonspeech = [[credit, 0.85, 0.86], ["", 1.0, 0.0]]
+    ev = [{"first": 2, "action": "drop", "side": None, "screen": screen_nonspeech}]
+    candidate = sr.replay_rescue(raw, ev)
+    kept = parse_srt(candidate.decode("utf8"))
+    assert [(b.index, b.text[0]) for b in kept] == [("1", "静かに。"), ("2", "なで、なで、なで。")]
+
+    # Stage-1 screen showing plausible speech on either ear MUST reject drop on replay.
+    screen_speech = [[credit, 0.85, 0.86], ["もっと固く", 0.12, 0.89]]
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_speech}])
+
+    # Non-finite values (NaN / Inf) in screen must be rejected.
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", float("nan"), 0.0]]}])
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", 0.9, float("inf")]]}])
+
+    # Stage-2 replace backed by Stage-1 screen verifies the skipped channel was non-speech.
+    raw3 = transcript()
+    good_screen = [["おーおーおーおー", 0.72, 1.41], ["窓から見える星だね。", 0.08, 0.95]]
+    ok_ev = [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": good_screen}]
+    assert [b.text[0] for b in parse_srt(sr.replay_rescue(raw3, ok_ev).decode("utf8"))[1:4]] == PARTS
+
+    # Skipping a channel whose Stage-1 screen showed plausible speech must fail replay.
+    bad_screen = [["別の台詞だよ。", 0.05, 0.9], ["窓から見える星だね。", 0.08, 0.95]]
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw3, [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": bad_screen}])
