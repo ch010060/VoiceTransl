@@ -110,6 +110,54 @@ def test_resolve_sakura_glossary_truncation_raises():
         client.close()
 
 
+@pytest.mark.parametrize(
+    "response_kwargs",
+    [
+        {"content": b"not-valid-json", "headers": {"content-type": "application/json"}},
+        {"json": {"choices": [{"finish_reason": "stop", "message": {"content": None}}]}},
+        {"json": {"choices": [{"finish_reason": "stop", "message": {"content": ["爱丽丝"]}}]}},
+    ],
+)
+def test_resolve_sakura_glossary_malformed_response_normalizes_and_falls_back(
+    tmp_path: Path, response_kwargs: dict
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompt = body["messages"][-1]["content"]
+        if "专有名词或人名" in prompt:
+            return httpx.Response(200, **response_kwargs)
+        src_lines = [line for line in prompt.splitlines() if line.startswith("「")]
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "\n".join(src_lines)}}]},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(OpenAICompatibleError):
+            resolve_sakura_glossary(
+                base_url="http://127.0.0.1:8080/v1",
+                model=SAKURA_QWEN3_MODEL,
+                terms=["アリス"],
+                client=client,
+            )
+        srt_in = _write_srt(tmp_path / "in.srt", ["アリスだよ。"])
+        srt_out = tmp_path / "out.srt"
+        translate_srt_to_simplified(
+            srt_in,
+            srt_out,
+            base_url="http://127.0.0.1:8080/v1",
+            model=SAKURA_QWEN3_MODEL,
+            client=client,
+            max_blocks=10,
+            work_id="work_bad_json",
+            work_terms=("アリス",),
+        )
+        assert len(parse_srt_file(srt_out)) == 1
+    finally:
+        client.close()
+
+
 def test_chat_completion_injects_only_matching_chunk_glossary():
     seen_prompts: list[str] = []
 

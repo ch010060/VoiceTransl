@@ -159,7 +159,10 @@ def resolve_sakura_glossary(
             timeout=timeout,
         )
         response.raise_for_status()
-        payload = response.json()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise OpenAICompatibleError(f"glossary response is not valid JSON: {exc}") from exc
         try:
             choice = payload["choices"][0]
             content = choice["message"]["content"]
@@ -167,6 +170,8 @@ def resolve_sakura_glossary(
             raise OpenAICompatibleError("unsupported glossary chat/completions response shape") from exc
         if choice.get("finish_reason") == "length":
             raise OpenAICompatibleError("glossary resolution truncated at max_tokens")
+        if not isinstance(content, str):
+            raise OpenAICompatibleError("glossary chat/completions content must be a string")
         translated = parse_translation_content(content, expected_count=len(clean_terms), source_texts=clean_terms)
         resolved: dict[str, str] = {}
         for src, dst in zip(clean_terms, translated):
