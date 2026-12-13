@@ -525,6 +525,20 @@ def test_stage1_screen_drop_and_tamper_verification():
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "trials": short_dialogue_plus_prompt}])
 
+    # When the original cue ITSELF is a fuzzy-matched prompt leak with short embedded dialogue
+    # (e.g. "待って。日本語の成人向けASMR音声作品です。"), both screen and Stage-2 drop checks
+    # must preserve the embedded dialogue rather than masking the whole original string.
+    fuzzy_orig = f"待って。{prompt_sentence}"
+    raw_fuzzy = transcript(fuzzy_orig, count=1)
+    assert sr.has_stereo_target(parse_srt(raw_fuzzy.decode("utf8")), DEFAULT_ASMR_INITIAL_PROMPT)
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw_fuzzy, [{"first": 2, "action": "drop", "side": None,
+                                      "screen": [[fuzzy_orig, 0.01, -0.2, 0.9], ["", 0.99, -5.0, 0.0]]}])
+    assert not sr._can_drop(short_dialogue_plus_prompt, single_span, sr._key(fuzzy_orig), DEFAULT_ASMR_INITIAL_PROMPT)
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw_fuzzy, [{"first": 2, "action": "drop", "side": None,
+                                      "trials": short_dialogue_plus_prompt}])
+
     # Non-finite values (NaN / Inf) or positive avg_logprob in screen must be rejected.
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", float("nan"), -1.0, 0.0]]}])
@@ -533,13 +547,22 @@ def test_stage1_screen_drop_and_tamper_verification():
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", 0.9, 0.5, 0.0]]}])
 
-    # Stage-2 replace backed by Stage-1 screen verifies the skipped channel was non-speech.
+    # Stage-2 replace backed by Stage-1 screen verifies explicitly skipped channels were non-speech,
+    # while allowing an escalated channel (not in skipped) that legitimately decoded to empty runs.
     raw3 = transcript()
     good_screen = [["おーおーおーおー", 0.72, -1.15, 1.41], ["窓から見える星だね。", 0.08, -0.25, 0.95]]
-    ok_ev = [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": good_screen}]
+    ok_ev = [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": good_screen, "skipped": [0]}]
     assert [b.text[0] for b in parse_srt(sr.replay_rescue(raw3, ok_ev).decode("utf8"))[1:4]] == PARTS
 
-    # Skipping a channel whose Stage-1 screen showed plausible speech must fail replay.
-    bad_screen = [["別の台詞だよ。", 0.05, -0.25, 0.9], ["窓から見える星だね。", 0.08, -0.25, 0.95]]
+    # Both channels escalated (skipped=[]); L legitimately returned empty runs in Stage 2 -> valid replace!
+    both_esc_screen = [["別の台詞だよ。", 0.05, -0.25, 0.9], ["窓から見える星だね。", 0.08, -0.25, 0.95]]
+    both_esc_ev = [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": both_esc_screen, "skipped": []}]
+    assert [b.text[0] for b in parse_srt(sr.replay_rescue(raw3, both_esc_ev).decode("utf8"))[1:4]] == PARTS
+
+    # Explicitly claiming skipped=[0] when Stage-1 screen[0] showed plausible speech MUST fail replay.
     with pytest.raises(ValueError):
-        sr.replay_rescue(raw3, [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": bad_screen}])
+        sr.replay_rescue(raw3, [{"first": 2, "action": "replace", "side": "R", "trials": votes(),
+                                 "screen": both_esc_screen, "skipped": [0]}])
+    # Claiming skipped=[0] without screen evidence MUST fail replay.
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw3, [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "skipped": [0]}])

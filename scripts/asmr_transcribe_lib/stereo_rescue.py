@@ -158,18 +158,12 @@ def _valid_screen_entry(entry):
             and 0 <= nsp <= 1 and avg_lp <= 0 and cr >= 0)
 
 
-def _hallucination_mask(key, original, prompt_key):
+def _hallucination_mask(key, prompt_key):
     """Return boolean mask marking only exact hallucination/prompt/repetition spans in `key`."""
     n = len(key)
     mask = [False] * n
     if not n:
         return mask
-    if len(original) >= 4:
-        pos = key.find(original)
-        while pos != -1:
-            for idx in range(pos, pos + len(original)):
-                mask[idx] = True
-            pos = key.find(original, pos + len(original))
     for match in _HALLUC_SPAN_RE.finditer(key):
         for idx in range(match.start(), match.end()):
             mask[idx] = True
@@ -180,28 +174,28 @@ def _hallucination_mask(key, original, prompt_key):
     return mask
 
 
-def _residual_non_hallucination(key, original, prompt_key):
-    mask = _hallucination_mask(key, original, prompt_key)
+def _residual_non_hallucination(key, prompt_key):
+    mask = _hallucination_mask(key, prompt_key)
     return "".join(ch for ch, is_h in zip(key, mask) if not is_h)
 
 
-def _screen_is_nonspeech(entry, original, prompt_key):
+def _screen_is_nonspeech(entry, prompt_key):
     text, nsp, avg_lp, _cr = entry
     k = _key(text)
     # Match Whisper's native silence gate (no_speech_prob >= 0.6 AND avg_logprob < -1.0),
     # and require escalation whenever >=2 non-hallucination chars remain (never short-circuit on CR).
     if nsp >= _SCREEN_NSP_THRESHOLD and avg_lp < _SCREEN_LOGPROB_THRESHOLD:
         return True
-    return len(_residual_non_hallucination(k, original, prompt_key)) < 2
+    return len(_residual_non_hallucination(k, prompt_key)) < 2
 
 
-def _can_drop_screen(screen, original, prompt):
+def _can_drop_screen(screen, prompt):
     if not isinstance(screen, (list, tuple)) or len(screen) not in (1, 2):
         return False
     if any(not _valid_screen_entry(entry) for entry in screen):
         return False
     prompt_key = _key(prompt)
-    return all(_screen_is_nonspeech(entry, original, prompt_key) for entry in screen)
+    return all(_screen_is_nonspeech(entry, prompt_key) for entry in screen)
 
 
 def _best_punctuated(votes):
@@ -212,7 +206,7 @@ def _reproduced(runs, original):
     return any(original in _key("".join(w[2] for w in run)) for run in runs)
 
 
-def _has_speech_in_run(run, spans, original, prompt_key):
+def _has_speech_in_run(run, spans, prompt_key):
     """Conservative speech-presence check for drop protection (no coverage/split requirement)."""
     start, end = spans[0][0], spans[-1][1]
     words = [(x, y, t, p) for x, y, t, p in run if x < end and y > start and _key(t)]
@@ -220,7 +214,7 @@ def _has_speech_in_run(run, spans, original, prompt_key):
         return False
     word_keys = [_key(w[2]) for w in words]
     joined = "".join(word_keys)
-    mask = _hallucination_mask(joined, original, prompt_key)
+    mask = _hallucination_mask(joined, prompt_key)
     residual_len = sum(1 for is_h in mask if not is_h)
     if residual_len < 2:
         return False
@@ -288,24 +282,33 @@ def _valid_trials(trials):
     return True
 
 
-def _screen_matches_skipped_channels(screen, trials, original, prompt):
+def _screen_matches_skipped_channels(screen, trials, prompt, *, skipped=None):
+    if skipped is None:
+        skipped_list = []
+    elif (not isinstance(skipped, (list, tuple))
+          or any(not isinstance(idx, int) or isinstance(idx, bool) or not 0 <= idx < len(trials) for idx in skipped)
+          or len(set(skipped)) != len(skipped)):
+        return False
+    else:
+        skipped_list = list(skipped)
     if screen is None:
-        return True
+        return not skipped_list
     if (not isinstance(screen, (list, tuple)) or len(screen) != len(trials)
             or any(not _valid_screen_entry(entry) for entry in screen)):
         return False
     prompt_key = _key(prompt)
-    for entry, runs in zip(screen, trials):
-        # Any channel left all-empty in Stage 2 must be backed by a non-speech Stage 1 screen.
-        if all(not run for run in runs) and not _screen_is_nonspeech(entry, original, prompt_key):
+    for ch_idx in skipped_list:
+        if not all(not run for run in trials[ch_idx]):
+            return False
+        if not _screen_is_nonspeech(screen[ch_idx], prompt_key):
             return False
     return True
 
 
-def _can_drop(trials, spans, original, prompt, *, screen=None):
+def _can_drop(trials, spans, original, prompt, *, screen=None, skipped=None):
     if not _valid_trials(trials):
         return False
-    if not _screen_matches_skipped_channels(screen, trials, original, prompt):
+    if not _screen_matches_skipped_channels(screen, trials, prompt, skipped=skipped):
         return False
     if _select(trials, spans, original, prompt, policy=POLICY) is not None:
         return False
@@ -313,7 +316,7 @@ def _can_drop(trials, spans, original, prompt, *, screen=None):
     for runs in trials:
         # Inspect every run individually (even if another run reproduced the hallucination)
         # using a conservative speech-presence check that protects short/partial real dialogue.
-        speech_runs = sum(1 for run in runs if _has_speech_in_run(run, spans, original, prompt_key))
+        speech_runs = sum(1 for run in runs if _has_speech_in_run(run, spans, prompt_key))
         if (len(runs) == 4 and speech_runs >= 2) or (len(runs) == 2 and speech_runs >= 1):
             return False
     return True
@@ -587,10 +590,11 @@ def rescue_stereo(raw, audio, model, checkpoint):
             cursor += n_ch
             orig_key = _key("".join(blocks[i].text))
             esc_chans = [c for c, entry in enumerate(g_screen)
-                         if not _screen_is_nonspeech(entry, orig_key, prompt_key)]
+                         if not _screen_is_nonspeech(entry, prompt_key)]
             if not esc_chans:
                 evidence.append(dict(first=i + 1, action="drop", side=None, screen=g_screen))
                 continue
+            skipped_chans = [c for c in range(n_ch) if c not in esc_chans]
             # Stage 2: shared-encoder batched consensus only on escalated channels.
             # Short single cues (<=4s) try tighter pads (0.5, 1.5) first to avoid pulling in adjacent sighs/loops.
             a, b = spans[0][0], spans[-1][1]
@@ -605,7 +609,7 @@ def rescue_stereo(raw, audio, model, checkpoint):
             selection = _select(trials, spans, orig_key, prompt)
             if selection:
                 evidence.append(dict(first=i + 1, action="replace", side=selection[0],
-                                     trials=trials, screen=g_screen))
+                                     trials=trials, screen=g_screen, skipped=skipped_chans))
                 continue
             fallback_trials = None
             if _should_try_fallback(trials, spans, previous, orig_key, prompt_key):
@@ -617,13 +621,13 @@ def rescue_stereo(raw, audio, model, checkpoint):
                     fb_selection = _select(fallback_trials, spans, orig_key, prompt)
                     if fb_selection:
                         evidence.append(dict(first=i + 1, action="replace", side=fb_selection[0],
-                                             trials=fallback_trials, screen=g_screen))
+                                             trials=fallback_trials, screen=g_screen, skipped=skipped_chans))
                         continue
-            if _can_drop(trials, spans, orig_key, prompt, screen=g_screen) and (
+            if _can_drop(trials, spans, orig_key, prompt, screen=g_screen, skipped=skipped_chans) and (
                     fallback_trials is None
-                    or _can_drop(fallback_trials, spans, orig_key, prompt, screen=g_screen)):
+                    or _can_drop(fallback_trials, spans, orig_key, prompt, screen=g_screen, skipped=skipped_chans)):
                 evidence.append(dict(first=i + 1, action="drop", side=None,
-                                     trials=trials, screen=g_screen))
+                                     trials=trials, screen=g_screen, skipped=skipped_chans))
     else:
         for i, spans, _kind in target_groups:
             previous = _previous_context(blocks, i, spans[0][0], prompt_key)
@@ -677,11 +681,12 @@ def replay_rescue(raw, evidence, *, policy=POLICY):
         spans = groups.pop(i)
         action = item.get("action", "replace")
         orig_key = _key("".join(original[i].text))
-        if policy == POLICY_V1 and (action != "replace" or "screen" in item):
+        if policy == POLICY_V1 and (action != "replace" or "screen" in item or "skipped" in item):
             raise ValueError("v1 rescue policy only supports replace")
         if action == "replace":
             screen = item.get("screen")
-            if policy == POLICY and not _screen_matches_skipped_channels(screen, item["trials"], orig_key, prompt):
+            skipped = item.get("skipped")
+            if policy == POLICY and not _screen_matches_skipped_channels(screen, item["trials"], prompt, skipped=skipped):
                 raise ValueError("stereo screen mismatch")
             choice = _select(item["trials"], spans, orig_key, prompt, policy=policy)
             if not choice or choice[0] != item["side"]:
@@ -694,10 +699,11 @@ def replay_rescue(raw, evidence, *, policy=POLICY):
             has_trials = "trials" in item
             has_screen = "screen" in item
             if has_trials:
-                if not _can_drop(item["trials"], spans, orig_key, prompt, screen=item.get("screen")):
+                if not _can_drop(item["trials"], spans, orig_key, prompt,
+                                 screen=item.get("screen"), skipped=item.get("skipped")):
                     raise ValueError("hallucination drop mismatch")
             elif has_screen:
-                if not _can_drop_screen(item["screen"], orig_key, prompt):
+                if "skipped" in item or not _can_drop_screen(item["screen"], prompt):
                     raise ValueError("screen drop mismatch")
             else:
                 raise ValueError("missing drop evidence")
