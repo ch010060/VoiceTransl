@@ -21,7 +21,7 @@ from .pipeline import TaskResult, process_audio_task, run_tasks
 from .runtime import CancellationToken, ObserverError, PipelineCancelled, PipelineEvent, TaskRuntime
 from .gui_errors import ExecutionFailure, failure_record, srt_failure
 from .srt_normalization import normalize_srt_bytes, TimestampOrderError, WARNING_CODE, FALLBACK_WARNING_CODE
-from .work_prompt import build_work_initial_prompt
+from .work_prompt import build_work_initial_prompt, extract_work_vocabulary
 from .srt_utils import parse_srt_file
 from .stereo_rescue import WARNING as RESCUE_WARNING, has_stereo_target
 
@@ -205,11 +205,15 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
         [t.track_id for t in ordered_tracks if t.task.action == "process" and not t.task.transcribe_srt_path.exists()],
         permits=asr_permits,
     )
+    tracks_by_work: dict[str, list[str]] = {}
+    for item in plan.tracks:
+        tracks_by_work.setdefault(item.work_id, []).append(item.task.audio_path.name)
+    work_vocab: dict[str, tuple[str, ...]] = {
+        work.work_id: extract_work_vocabulary(work.relative_path, tracks_by_work.get(work.work_id, ()))
+        for work in plan.works
+    }
     work_prompts: dict[str, str | None] = {}
     if settings.get("initial_prompt") is not None:
-        tracks_by_work: dict[str, list[str]] = {}
-        for item in plan.tracks:
-            tracks_by_work.setdefault(item.work_id, []).append(item.task.audio_path.name)
         for work in plan.works:
             work_prompts[work.work_id] = build_work_initial_prompt(
                 settings["initial_prompt"],
@@ -474,10 +478,14 @@ def run_plan(plan: ExecutionPlan, *, project_root: Path | str,
 
                 try:
                     parameters = inspect.signature(translator).parameters
+                    call_kwargs = {}
                     if "progress_callback" in parameters or any(p.kind == p.VAR_KEYWORD for p in parameters.values()):
-                        output = translator(source, target, progress_callback=report_translation)
-                    else:
-                        output = translator(source, target)
+                        call_kwargs["progress_callback"] = report_translation
+                    if "work_id" in parameters:
+                        call_kwargs["work_id"] = track.work_id
+                    if "work_terms" in parameters:
+                        call_kwargs["work_terms"] = work_vocab.get(track.work_id, ())
+                    output = translator(source, target, **call_kwargs)
                 except (ObserverError, PipelineCancelled, ExecutionFailure):
                     raise
                 except Exception as exc:

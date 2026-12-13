@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -14,8 +14,11 @@ from .openai_compatible import (
     OpenAICompatibleError,
     SAKURA_QWEN3_MODEL,
     chat_completion_json_array,
+    is_sakura_model,
+    resolve_sakura_glossary,
 )
 from .srt_utils import parse_srt_file, replace_block_text, validate_same_timing, write_srt_file
+from .work_prompt import extract_srt_glossary_terms
 
 DEFAULT_RETRY_STEP = 0.15
 
@@ -96,7 +99,57 @@ class SharedTranslationPool:
         self._lock = threading.Lock()
         self._active_files = 0
         self._active_workers = 0
+        self._work_glossary_locks: dict[str, threading.Lock] = {}
+        self._work_glossaries: dict[str, dict[str, str]] = {}
+        self._work_attempted_terms: dict[str, set[str]] = {}
         self.executor = ThreadPoolExecutor(max_workers=self.max_slots, thread_name_prefix="asmr-qwen3")
+
+    def resolve_work_glossary(
+        self,
+        work_id: str,
+        terms: Sequence[str],
+        *,
+        base_url: str,
+        model: str,
+        client: httpx.Client | None = None,
+    ) -> dict[str, str]:
+        """Resolve and cache per-Work proper-noun translations once under a per-Work lock."""
+        clean_terms = [t for t in dict.fromkeys(terms) if t]
+        if not clean_terms:
+            return {}
+        with self._lock:
+            work_lock = self._work_glossary_locks.setdefault(work_id, threading.Lock())
+        with work_lock:
+            glossary = self._work_glossaries.setdefault(work_id, {})
+            attempted = self._work_attempted_terms.setdefault(work_id, set())
+            remaining_budget = max(0, 12 - len(attempted))
+            missing = [term for term in clean_terms if term not in attempted][:remaining_budget]
+            if missing:
+                attempted.update(missing)
+                gate_ctx = self.gpu_gate.shared() if self.gpu_gate is not None else nullcontext()
+                try:
+                    # Acquire semaphore outside gpu_gate to match chunk translation lock order.
+                    with self.semaphore:
+                        with gate_ctx:
+                            resolved = resolve_sakura_glossary(
+                                base_url=base_url,
+                                model=model,
+                                terms=missing,
+                                client=client or self.client,
+                            )
+                    glossary.update(resolved)
+                except OpenAICompatibleError:
+                    pass
+            return dict(glossary)
+
+    def get_work_glossary(self, work_id: str) -> dict[str, str]:
+        """Return already-cached glossary entries for a Work without issuing any HTTP request."""
+        with self._lock:
+            work_lock = self._work_glossary_locks.get(work_id)
+        if work_lock is None:
+            return {}
+        with work_lock:
+            return dict(self._work_glossaries.get(work_id, {}))
 
     @contextmanager
     def enter_file(self):
@@ -150,6 +203,8 @@ def translate_srt_to_simplified(
     context_lines: int = DEFAULT_HISTORY_MAX_LINES,
     translation_pool: SharedTranslationPool | None = None,
     progress_callback: Callable[[int, int], None] | None = None,
+    work_id: str | None = None,
+    work_terms: Sequence[str] | None = None,
 ) -> Path:
     source = Path(source_srt_path)
     target = Path(target_srt_path)
@@ -167,6 +222,7 @@ def translate_srt_to_simplified(
     active_client = client or (translation_pool.client if translation_pool is not None else httpx.Client(timeout=120.0))
     semaphore = translation_pool.semaphore if translation_pool is not None else None
     gpu_gate = translation_pool.gpu_gate if translation_pool is not None else None
+    active_glossary: dict[str, str] | None = None
 
     all_pairs: list[tuple[list[str], list[str]]] = []
     local_lock = threading.Lock()
@@ -218,6 +274,7 @@ def translate_srt_to_simplified(
                     context_lines=context_lines,
                     semaphore=semaphore,
                     gpu_gate=gpu_gate,
+                    glossary=active_glossary,
                 )
                 with local_lock:
                     all_pairs.append((chunk, translated))
@@ -234,6 +291,36 @@ def translate_srt_to_simplified(
                 translation_pool.release_worker()
 
     try:
+        if unique_texts and is_sakura_model(model) and (work_id is not None or work_terms is not None):
+            candidate_terms = extract_srt_glossary_terms(unique_texts, existing_terms=work_terms or ())
+            joined_unique = "\n".join(unique_texts)
+            if candidate_terms and any(term in joined_unique for term in candidate_terms):
+                if translation_pool is not None and work_id is not None:
+                    active_glossary = translation_pool.resolve_work_glossary(
+                        work_id,
+                        candidate_terms,
+                        base_url=base_url,
+                        model=model,
+                        client=active_client,
+                    )
+                else:
+                    sem_ctx = semaphore if semaphore is not None else nullcontext()
+                    gate_ctx = gpu_gate.shared() if gpu_gate is not None else nullcontext()
+                    try:
+                        with sem_ctx:
+                            with gate_ctx:
+                                active_glossary = resolve_sakura_glossary(
+                                    base_url=base_url,
+                                    model=model,
+                                    terms=candidate_terms,
+                                    client=active_client,
+                                )
+                    except OpenAICompatibleError:
+                        active_glossary = None
+            elif translation_pool is not None and work_id is not None:
+                active_glossary = translation_pool.get_work_glossary(work_id)
+            if not active_glossary:
+                active_glossary = None
         if chunks and progress_callback is not None:
             progress_callback(0, total_chunks)
         if chunks and translation_pool is not None and model == SAKURA_QWEN3_MODEL:
@@ -250,7 +337,7 @@ def translate_srt_to_simplified(
                         future = translation_pool.executor.submit(
                             _translate_chunk_resilient, chunk, base_url=base_url, model=model,
                             client=active_client, max_retries=max_retries, context_lines=0,
-                            semaphore=semaphore, gpu_gate=gpu_gate,
+                            semaphore=semaphore, gpu_gate=gpu_gate, glossary=active_glossary,
                         )
                         pending[future] = chunk
                     if not pending:
@@ -328,6 +415,7 @@ def _translate_chunk_resilient(
     context_lines: int = 0,
     semaphore: threading.Semaphore | None = None,
     gpu_gate: GpuPhaseGate | None = None,
+    glossary: Mapping[str, str] | None = None,
 ) -> list[str]:
     try:
         retry_kwargs = {}
@@ -337,6 +425,8 @@ def _translate_chunk_resilient(
             retry_kwargs["semaphore"] = semaphore
         if gpu_gate is not None:
             retry_kwargs["gpu_gate"] = gpu_gate
+        if glossary:
+            retry_kwargs["glossary"] = glossary
         return _translate_chunk_with_retry(
             texts,
             base_url=base_url,
@@ -361,6 +451,7 @@ def _translate_chunk_resilient(
             context_lines=0,
             semaphore=semaphore,
             gpu_gate=gpu_gate,
+            glossary=glossary,
         )
         right_out = _translate_chunk_resilient(
             right_src,
@@ -372,6 +463,7 @@ def _translate_chunk_resilient(
             context_lines=0,
             semaphore=semaphore,
             gpu_gate=gpu_gate,
+            glossary=glossary,
         )
         return left_out + right_out
 
@@ -386,6 +478,7 @@ def _translate_chunk_with_retry(
     history: tuple[Sequence[str], Sequence[str]] | None = None,
     semaphore: threading.Semaphore | None = None,
     gpu_gate: GpuPhaseGate | None = None,
+    glossary: Mapping[str, str] | None = None,
 ) -> list[str]:
     last_error: OpenAICompatibleError | None = None
     for attempt in range(max_retries):
@@ -394,6 +487,7 @@ def _translate_chunk_with_retry(
             effective_history = history if attempt == 0 else None
             sem_ctx = semaphore if semaphore is not None else nullcontext()
             gate_ctx = gpu_gate.shared() if gpu_gate is not None else nullcontext()
+            extra = {"glossary": glossary} if glossary else {}
             # Acquire semaphore outside gpu_gate so a waiting ASR writer drains only active HTTP calls.
             with sem_ctx:
                 with gate_ctx:
@@ -404,6 +498,7 @@ def _translate_chunk_with_retry(
                         client=client,
                         frequency_penalty=DEFAULT_FREQUENCY_PENALTY + DEFAULT_RETRY_STEP * attempt,
                         history=effective_history,
+                        **extra,
                     )
         except OpenAICompatibleError as exc:
             last_error = exc
