@@ -117,12 +117,14 @@ def _adapters(plan, native_metadata, *, project_root=None, cancel_token=None):
         detected = probe_server_slots(settings["translate_api"])
         max_slots = max(1, min(detected or 6, 16))
         translation_pool = SharedTranslationPool(max_slots=max_slots, gpu_gate=gpu_gate)
-        def translate(source, target, *, progress_callback=None):
+        def translate(source, target, *, progress_callback=None, work_id=None, work_terms=()):
             return translate_srt_to_simplified(
                 source, target, base_url=settings["translate_api"],
                 model=settings["translate_model"], max_blocks=settings["translate_chunk_size"],
                 translation_pool=translation_pool,
                 progress_callback=progress_callback,
+                work_id=work_id,
+                work_terms=work_terms,
             )
         translate.close = translation_pool.close
         translator = translate

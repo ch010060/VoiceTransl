@@ -140,6 +140,75 @@ def extract_work_vocabulary(
     return tuple(selected)
 
 
+_HONORIFIC_SUFFIX_RE = re.compile(r"(?:様|ちゃん|くん|さん|先生|先輩)$")
+_PURE_KATAKANA_RE = re.compile(r"^[ァ-ヶー]{3,12}$")
+
+
+def normalize_glossary_term(term: str) -> str:
+    """Normalize a proper-noun term for translation glossaries.
+
+    Strips honorific suffixes from pure-katakana names (>=3 chars) so one entry
+    (e.g. ``メンデル``) locks both ``メンデル様`` and bare ``メンデル``, while keeping
+    kanji honorific forms (e.g. ``敦矢様``) intact to avoid colliding with common words.
+    """
+    cleaned = term.strip()
+    if not cleaned:
+        return ""
+    stem = _HONORIFIC_SUFFIX_RE.sub("", cleaned)
+    if stem != cleaned and _PURE_KATAKANA_RE.match(stem) and _valid_katakana(stem):
+        return stem
+    return cleaned
+
+
+def extract_srt_glossary_terms(
+    texts: Sequence[str],
+    *,
+    existing_terms: Sequence[str] = (),
+    max_terms: int = 8,
+) -> tuple[str, ...]:
+    """Combine Work-level terms with repeated honorific names found in a track's Japanese SRT."""
+    selected: list[str] = []
+
+    def _add(raw_term: str) -> None:
+        norm = normalize_glossary_term(raw_term)
+        if not norm or len(selected) >= max_terms:
+            return
+        if any(norm == existing or norm in existing or existing in norm for existing in selected):
+            return
+        selected.append(norm)
+
+    for term in existing_terms:
+        _add(term)
+
+    # Scan SRT lines for repeated honorific character names (count >= 2 distinct lines).
+    line_counts: Counter[str] = Counter()
+    first_seen: dict[str, int] = {}
+    order = 0
+    for raw_line in texts:
+        seen_in_line: set[str] = set()
+        for match in _HONORIFIC_RE.finditer(raw_line):
+            term = match.group(1)
+            stem = _HONORIFIC_SUFFIX_RE.sub("", term)
+            if len(stem) < 2 or not _valid_honorific(term):
+                continue
+            norm = normalize_glossary_term(term)
+            if not norm or norm in seen_in_line:
+                continue
+            seen_in_line.add(norm)
+            line_counts[norm] += 1
+            if norm not in first_seen:
+                first_seen[norm] = order
+                order += 1
+
+    ranked = sorted(
+        (term for term, count in line_counts.items() if count >= 2),
+        key=lambda t: (-line_counts[t], first_seen[t]),
+    )
+    for term in ranked:
+        _add(term)
+    return tuple(selected)
+
+
 def build_work_initial_prompt(
     base_prompt: str | None,
     work_name: str,

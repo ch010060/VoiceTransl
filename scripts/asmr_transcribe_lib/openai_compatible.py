@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -85,8 +85,105 @@ SAKURA_SYSTEM_PROMPT = (
     "并联系上下文正确使用人称代词，注意不要擅自添加原文中没有的代词，也不要擅自增加或减少换行。"
 )
 SAKURA_USER_PREFIX = "将下面的日文文本翻译成中文："
+SAKURA_GLOSSARY_PREFIX = "根据以下术语表（可以为空）：\n"
+SAKURA_GLOSSARY_USER_PREFIX = "将下面的日文文本根据对应关系和备注翻译成中文："
+SAKURA_GLOSSARY_RESOLVE_PREFIX = (
+    "将下面每行的日文专有名词或人名翻译成简体中文，保持行数一一对应，不要添加解释：\n"
+)
 SAKURA_QWEN3_MODEL = "sakura-14b-qwen3-v2.0beta1-q4km.gguf"
 SAKURA_QWEN3_CHUNK_SIZE = 10
+
+
+def is_sakura_model(model: str) -> bool:
+    return "sakura" in str(model).lower()
+
+
+def _valid_glossary_value(src: str, dst: str) -> str | None:
+    cleaned = dst.strip().strip("「」『』\"'。，、！？!? ")
+    if (not cleaned or "\n" in cleaned or "\r" in cleaned
+            or "->" in cleaned or "#" in cleaned or ":" in cleaned or "：" in cleaned
+            or any("\u3040" <= ch <= "\u30ff" for ch in cleaned)
+            or len(cleaned) > max(12, len(src) * 2)):
+        return None
+    return cleaned
+
+
+def _filter_chunk_glossary(
+    lines: Sequence[str],
+    glossary: Mapping[str, str] | None,
+) -> list[tuple[str, str]]:
+    if not glossary:
+        return []
+    joined = "\n".join(lines)
+    active: list[tuple[str, str]] = []
+    for raw_src, raw_dst in glossary.items():
+        src = str(raw_src).strip()
+        dst = str(raw_dst).strip()
+        if (not src or not dst or "\n" in src or "\r" in src or "->" in src
+                or "\n" in dst or "\r" in dst or "->" in dst):
+            continue
+        if src in joined:
+            active.append((src, dst))
+    return active
+
+
+def resolve_sakura_glossary(
+    *,
+    base_url: str,
+    model: str,
+    terms: Sequence[str],
+    client: httpx.Client | None = None,
+    timeout: float = 30.0,
+) -> dict[str, str]:
+    """Resolve a small list of Japanese proper nouns to consistent Simplified Chinese via Sakura."""
+    clean_terms = [t.strip() for t in dict.fromkeys(terms) if t and t.strip() and "\n" not in t and "\r" not in t]
+    if not clean_terms:
+        return {}
+    owns_client = client is None
+    active_client = client or httpx.Client(timeout=timeout)
+    try:
+        prompt_lines = [f"「{term}」" for term in clean_terms]
+        response = active_client.post(
+            endpoint_url(base_url, "chat/completions"),
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SAKURA_SYSTEM_PROMPT},
+                    {"role": "user", "content": SAKURA_GLOSSARY_RESOLVE_PREFIX + "\n".join(prompt_lines)},
+                ],
+                "temperature": 0.0,
+                "top_p": 0.3,
+                "frequency_penalty": 0.0,
+                "max_tokens": max(32, min(256, len(clean_terms) * 16)),
+            },
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise OpenAICompatibleError(f"glossary response is not valid JSON: {exc}") from exc
+        try:
+            choice = payload["choices"][0]
+            content = choice["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise OpenAICompatibleError("unsupported glossary chat/completions response shape") from exc
+        if choice.get("finish_reason") == "length":
+            raise OpenAICompatibleError("glossary resolution truncated at max_tokens")
+        if not isinstance(content, str):
+            raise OpenAICompatibleError("glossary chat/completions content must be a string")
+        translated = parse_translation_content(content, expected_count=len(clean_terms), source_texts=clean_terms)
+        resolved: dict[str, str] = {}
+        for src, dst in zip(clean_terms, translated):
+            valid = _valid_glossary_value(src, dst)
+            if valid is not None:
+                resolved[src] = valid
+        return resolved
+    except httpx.HTTPError as exc:
+        raise OpenAICompatibleError(f"glossary resolution request failed: {exc}") from exc
+    finally:
+        if owns_client:
+            active_client.close()
 
 
 def to_prompt_lines(texts: Sequence[str]) -> list[str]:
@@ -142,12 +239,18 @@ def chat_completion_json_array(
     max_tokens: int | None = None,
     frequency_penalty: float = DEFAULT_FREQUENCY_PENALTY,
     history: tuple[Sequence[str], Sequence[str]] | None = None,
+    glossary: Mapping[str, str] | None = None,
 ) -> list[str]:
     owns_client = client is None
     active_client = client or httpx.Client(timeout=timeout)
     try:
         lines = to_prompt_lines(texts)
-        prefix = SAKURA_USER_PREFIX
+        active_glossary = _filter_chunk_glossary(lines, glossary)
+        if active_glossary:
+            glossary_block = "\n".join(f"{src}->{dst}" for src, dst in active_glossary)
+            prefix = f"{SAKURA_GLOSSARY_PREFIX}{glossary_block}\n{SAKURA_GLOSSARY_USER_PREFIX}"
+        else:
+            prefix = SAKURA_USER_PREFIX
         if model == SAKURA_QWEN3_MODEL:
             # Frame each cue separately and keep previous dialogue out of this request.
             history = None
