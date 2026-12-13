@@ -472,31 +472,47 @@ def test_stage1_screen_drop_and_tamper_verification():
     credit = "ご視聴ありがとうございました。"
     raw = transcript(credit, count=1)
 
-    # Valid Stage-1 non-speech screen drops cleanly and replays deterministically.
-    screen_nonspeech = [[credit, 0.85, 0.86], ["", 1.0, 0.0]]
+    # Valid Stage-1 non-speech screen (reproduced credit or Whisper silence nsp>=0.6 & avg_lp<-1.0) drops cleanly.
+    screen_nonspeech = [[credit, 0.85, -0.35, 0.86], ["うっ", 0.65, -1.25, 0.43]]
     ev = [{"first": 2, "action": "drop", "side": None, "screen": screen_nonspeech}]
     candidate = sr.replay_rescue(raw, ev)
     kept = parse_srt(candidate.decode("utf8"))
     assert [(b.index, b.text[0]) for b in kept] == [("1", "静かに。"), ("2", "なで、なで、なで。")]
 
-    # Stage-1 screen showing plausible speech on either ear MUST reject drop on replay.
-    screen_speech = [[credit, 0.85, 0.86], ["もっと固く", 0.12, 0.89]]
+    # Stage-1 screen showing confident decoded speech MUST reject drop on replay,
+    # even when no_speech_prob is high (>= 0.6) so long as avg_logprob >= -1.0.
+    screen_speech = [[credit, 0.85, -0.35, 0.86], ["もっと固く", 0.12, -0.45, 0.89]]
     with pytest.raises(ValueError):
         sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_speech}])
+    screen_high_nsp_speech = [["窓を開けて。", 0.61, -0.35, 0.8], ["", 0.99, -5.0, 0.0]]
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": screen_high_nsp_speech}])
 
-    # Non-finite values (NaN / Inf) in screen must be rejected.
+    # Padded reproduction outside the target interval must NOT suppress protection for in-target speech.
+    single_span = [(5.0, 7.0)]
+    padded_outer_repro = [
+        [[], [], [], []],
+        [[[5.1, 5.6, "窓を開けて。", 0.95], [7.1, 7.6, credit, 0.9]] for _ in range(4)],
+    ]
+    assert not sr._can_drop(padded_outer_repro, single_span, sr._key(credit), DEFAULT_ASMR_INITIAL_PROMPT)
     with pytest.raises(ValueError):
-        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", float("nan"), 0.0]]}])
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "trials": padded_outer_repro}])
+
+    # Non-finite values (NaN / Inf) or positive avg_logprob in screen must be rejected.
     with pytest.raises(ValueError):
-        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", 0.9, float("inf")]]}])
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", float("nan"), -1.0, 0.0]]}])
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", 0.9, -1.2, float("inf")]]}])
+    with pytest.raises(ValueError):
+        sr.replay_rescue(raw, [{"first": 2, "action": "drop", "side": None, "screen": [["", 0.9, 0.5, 0.0]]}])
 
     # Stage-2 replace backed by Stage-1 screen verifies the skipped channel was non-speech.
     raw3 = transcript()
-    good_screen = [["おーおーおーおー", 0.72, 1.41], ["窓から見える星だね。", 0.08, 0.95]]
+    good_screen = [["おーおーおーおー", 0.72, -1.15, 1.41], ["窓から見える星だね。", 0.08, -0.25, 0.95]]
     ok_ev = [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": good_screen}]
     assert [b.text[0] for b in parse_srt(sr.replay_rescue(raw3, ok_ev).decode("utf8"))[1:4]] == PARTS
 
     # Skipping a channel whose Stage-1 screen showed plausible speech must fail replay.
-    bad_screen = [["別の台詞だよ。", 0.05, 0.9], ["窓から見える星だね。", 0.08, 0.95]]
+    bad_screen = [["別の台詞だよ。", 0.05, -0.25, 0.9], ["窓から見える星だね。", 0.08, -0.25, 0.95]]
     with pytest.raises(ValueError):
         sr.replay_rescue(raw3, [{"first": 2, "action": "replace", "side": "R", "trials": votes(), "screen": bad_screen}])

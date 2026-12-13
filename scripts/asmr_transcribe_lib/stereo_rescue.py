@@ -22,6 +22,7 @@ _SCREEN_PAD = 0.5
 _SCREEN_MAX_TOKENS = 64
 _SCREEN_BATCH_SIZE = 12
 _SCREEN_NSP_THRESHOLD = 0.6
+_SCREEN_LOGPROB_THRESHOLD = -1.0
 _SCREEN_CR_THRESHOLD = 2.4
 _KANA = str.maketrans({i: i - 96 for i in range(0x30A1, 0x30F7)})
 _CREDIT_RE = re.compile(
@@ -144,19 +145,23 @@ def _valid_word_entry(entry):
 
 
 def _valid_screen_entry(entry):
-    if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+    if not isinstance(entry, (list, tuple)) or len(entry) != 4:
         return False
-    text, nsp, cr = entry
-    return (isinstance(text, str) and _is_finite_number(nsp) and _is_finite_number(cr)
-            and 0 <= nsp <= 1 and cr >= 0)
+    text, nsp, avg_lp, cr = entry
+    return (isinstance(text, str) and _is_finite_number(nsp)
+            and _is_finite_number(avg_lp) and _is_finite_number(cr)
+            and 0 <= nsp <= 1 and avg_lp <= 0 and cr >= 0)
 
 
 def _screen_is_nonspeech(entry, original, prompt_key):
-    text, nsp, cr = entry
+    text, nsp, avg_lp, cr = entry
     k = _key(text)
+    # Match Whisper's native silence gate (no_speech_prob >= 0.6 AND avg_logprob < -1.0)
+    # so confident decoded dialogue is always escalated to Stage 2 regardless of nsp.
+    whisper_silence = nsp >= _SCREEN_NSP_THRESHOLD and avg_lp < _SCREEN_LOGPROB_THRESHOLD
     return (len(k) < 2 or original in k
             or _is_hallucination_text(k, prompt_key, policy=POLICY)
-            or nsp >= _SCREEN_NSP_THRESHOLD or cr >= _SCREEN_CR_THRESHOLD)
+            or whisper_silence or cr >= _SCREEN_CR_THRESHOLD)
 
 
 def _can_drop_screen(screen, original, prompt):
@@ -178,14 +183,12 @@ def _reproduced(runs, original):
 
 def _has_speech_in_run(run, spans, original, prompt_key):
     """Conservative speech-presence check for drop protection (no coverage/split requirement)."""
-    if original in _key("".join(w[2] for w in run)):
-        return False
     start, end = spans[0][0], spans[-1][1]
     words = [(x, y, t, p) for x, y, t, p in run if x < end and y > start and _key(t)]
     if not words:
         return False
     joined = _key("".join(w[2] for w in words))
-    if len(joined) < 2 or _is_hallucination_text(joined, prompt_key, policy=POLICY):
+    if len(joined) < 2 or original in joined or _is_hallucination_text(joined, prompt_key, policy=POLICY):
         return False
     return median(w[3] for w in words) >= .7
 
@@ -339,15 +342,18 @@ def _ct2_batch_screen(model, clips, checkpoint):
             max_length=max_len,
             suppress_blank=True,
             suppress_tokens=suppress,
-            return_scores=False,
+            return_scores=True,
             return_no_speech_prob=True,
             sampling_temperature=0.0,
         )
         for res in results:
-            toks = [t for t in res.sequences_ids[0] if t < tokenizer.timestamp_begin]
+            seq = res.sequences_ids[0]
+            seq_len = len(seq)
+            avg_lp = float(res.scores[0]) * seq_len / (seq_len + 1) if seq_len else -5.0
+            toks = [t for t in seq if t < tokenizer.timestamp_begin]
             text = tokenizer.decode(toks).strip()
             cr = _compression_ratio(text) if text else 0.0
-            out.append([text, round(float(res.no_speech_prob), 4), round(float(cr), 3)])
+            out.append([text, round(float(res.no_speech_prob), 4), round(avg_lp, 4), round(float(cr), 3)])
         checkpoint()
     return out
 
@@ -490,14 +496,18 @@ def _previous_context(blocks, i, start, prompt_key):
                    and not re.search("ご視聴|おやすみ", "".join(b.text)))[-80:]
 
 
-def _should_try_short_fallback(trials, spans, previous, orig_key):
+def _should_try_fallback(trials, spans, previous, orig_key, prompt_key):
     if not (_key(previous) and len(spans) == 1 and spans[0][1] - spans[0][0] <= 6.0):
         return False
-    # Only retry short pads when pad=1 already produced a valid split (pad=5 likely pulled in a sigh/loop).
-    return any(
-        not _reproduced([runs[r_idx]], orig_key) and _split(runs[r_idx], spans) is not None
-        for runs in trials for r_idx in range(min(2, len(runs)))
-    )
+    # Only retry alternate pads when at least one run already produced a clean non-hallucination split.
+    for runs in trials:
+        for run in runs:
+            if _reproduced([run], orig_key):
+                continue
+            vote = _split(run, spans)
+            if vote and not _is_hallucination_text(_key("".join(vote)), prompt_key, policy=POLICY):
+                return True
+    return False
 
 
 def rescue_stereo(raw, audio, model, checkpoint):
@@ -539,27 +549,33 @@ def rescue_stereo(raw, audio, model, checkpoint):
                 evidence.append(dict(first=i + 1, action="drop", side=None, screen=g_screen))
                 continue
             # Stage 2: shared-encoder batched consensus only on escalated channels.
+            # Short single cues (<=4s) try tighter pads (0.5, 1.5) first to avoid pulling in adjacent sighs/loops.
             a, b = spans[0][0], spans[-1][1]
-            win2 = _read_resampled_window(audio, a, b, 5.0)
+            short_single = len(spans) == 1 and (b - a) <= 4.0
+            primary_pads, fallback_pads = ((0.5, 1.5), (1, 5)) if short_single else ((1, 5), (0.5, 1.5))
+            win2 = _read_resampled_window(audio, a, b, max(primary_pads))
             if win2 is None:
                 continue
             data2, left2 = win2
             previous = _previous_context(blocks, i, a, prompt_key)
-            trials = _ct2_batch_decode_group(model, data2, left2, spans, previous, (1, 5), esc_chans, checkpoint)
+            trials = _ct2_batch_decode_group(model, data2, left2, spans, previous, primary_pads, esc_chans, checkpoint)
             selection = _select(trials, spans, orig_key, prompt)
             if selection:
                 evidence.append(dict(first=i + 1, action="replace", side=selection[0],
                                      trials=trials, screen=g_screen))
                 continue
             fallback_trials = None
-            if _should_try_short_fallback(trials, spans, previous, orig_key):
-                fallback_trials = _ct2_batch_decode_group(
-                    model, data2, left2, spans, previous, (0.5, 1.5), esc_chans, checkpoint)
-                fb_selection = _select(fallback_trials, spans, orig_key, prompt)
-                if fb_selection:
-                    evidence.append(dict(first=i + 1, action="replace", side=fb_selection[0],
-                                         trials=fallback_trials, screen=g_screen))
-                    continue
+            if _should_try_fallback(trials, spans, previous, orig_key, prompt_key):
+                win_fb = _read_resampled_window(audio, a, b, max(fallback_pads))
+                if win_fb is not None:
+                    data_fb, left_fb = win_fb
+                    fallback_trials = _ct2_batch_decode_group(
+                        model, data_fb, left_fb, spans, previous, fallback_pads, esc_chans, checkpoint)
+                    fb_selection = _select(fallback_trials, spans, orig_key, prompt)
+                    if fb_selection:
+                        evidence.append(dict(first=i + 1, action="replace", side=fb_selection[0],
+                                             trials=fallback_trials, screen=g_screen))
+                        continue
             if _can_drop(trials, spans, orig_key, prompt, screen=g_screen) and (
                     fallback_trials is None
                     or _can_drop(fallback_trials, spans, orig_key, prompt, screen=g_screen)):
@@ -577,7 +593,7 @@ def rescue_stereo(raw, audio, model, checkpoint):
                 evidence.append(dict(first=i + 1, action="replace", side=selection[0], trials=trials))
                 continue
             fallback_trials = None
-            if _should_try_short_fallback(trials, spans, previous, orig_key):
+            if _should_try_fallback(trials, spans, previous, orig_key, prompt_key):
                 fallback_trials = _decode(audio, spans, previous, model, checkpoint, pads=(0.5, 1.5))
                 if fallback_trials:
                     fb_selection = _select(fallback_trials, spans, orig_key, prompt)
